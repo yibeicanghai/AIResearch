@@ -1,0 +1,979 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MHMoE 团队网格并行建模器(A5 950PR)</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2330;--mut:#5b6572;--line:#dde2e9;--acc:#0b62d6;--ok:#0d7a4f;--bad:#b3261e;--hi:#fff7e0}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 22px}
+header h1{font-size:19px;margin:0 0 4px}
+header .sub{color:var(--mut);font-size:12.5px}
+.badge{display:inline-block;margin-left:10px;padding:2px 10px;border-radius:12px;font-size:12px;vertical-align:2px}
+.badge.ok{background:#e5f4ec;color:var(--ok)}.badge.bad{background:#fbe9e7;color:var(--bad)}
+main{display:grid;grid-template-columns:400px 1fr;gap:14px;padding:14px 18px;max-width:1700px;margin:0 auto}
+aside{display:flex;flex-direction:column;gap:10px}
+details.cfg{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+details.cfg summary{cursor:pointer;font-weight:600;padding:2px 0}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
+.grid2>.fld{min-width:0}
+.fld{display:flex;flex-direction:column;gap:2px;margin-top:6px}
+.fld label{font-size:12px;color:var(--mut)}
+.fld input,.fld select{padding:5px 6px;border:1px solid var(--line);border-radius:6px;font-size:13px;background:#fff;width:100%;min-width:0;box-sizing:border-box}
+.fld input:focus,.fld select:focus{outline:1.5px solid var(--acc)}
+.fld .hint{font-size:11px;color:#8a93a0;overflow-wrap:anywhere}
+section.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin-bottom:14px}
+section.panel h2{font-size:15px;margin:0 0 10px;border-left:4px solid var(--acc);padding-left:8px}
+table.tb{border-collapse:collapse;width:100%;font-size:12.5px;margin:6px 0}
+table.tb th,table.tb td{border:1px solid var(--line);padding:5px 8px;text-align:right;white-space:nowrap}
+table.tb th{background:#eef2f7;font-weight:600}
+table.tb td.l,table.tb th.l{text-align:left}
+table.tb tr.hl td{background:var(--hi)}
+.tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px}
+.tag.ok{background:#e5f4ec;color:var(--ok)}.tag.bad{background:#fbe9e7;color:var(--bad)}.tag.warn{background:#fdf3d7;color:#8a6d00}
+details.calc{margin-top:8px}
+details.calc summary{cursor:pointer;color:var(--acc);font-size:12.5px}
+details.calc pre{background:#0f1622;color:#d7e3f4;padding:10px 12px;border-radius:8px;font-size:11.5px;line-height:1.65;overflow:auto;white-space:pre-wrap}
+.bar{display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid var(--line);margin:8px 0}
+.bar div{display:flex;align-items:center;justify-content:center;font-size:11px;color:#fff;white-space:nowrap;overflow:hidden}
+.lgd{display:flex;flex-wrap:wrap;gap:10px;font-size:11.5px;color:var(--mut);margin-top:4px}
+.lgd i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.warnbox{background:#fdf3d7;border:1px solid #ecd9a0;color:#6b5600;border-radius:8px;padding:8px 12px;font-size:12.5px;margin-bottom:10px;display:none}
+.note{color:var(--mut);font-size:12px;margin-top:6px}
+button{padding:6px 14px;border:1px solid var(--acc);background:var(--acc);color:#fff;border-radius:7px;font-size:13px;cursor:pointer;margin-right:8px}
+button.sec{background:#fff;color:var(--acc)}
+button.danger{background:#fff;color:var(--bad);border-color:var(--bad)}
+svg text{font-family:inherit}
+.svgwrap{overflow:auto}
+@media (max-width:1100px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>MHMoE 团队网格并行建模器 <span id="sc-badge" class="badge">自检…</span></h1>
+  <div class="sub">通用 (G,P) 布局:W 卡 = G 头组 × P 团队卡;行=交换组(token all2all),列=团队(权重 allgather)。默认:MAGI-2 preview 结构 / routed=MXFP4、shared=MXFP8 / S=0.4M / W=8 (G=4,P=2) / 950PR。<b>域感知放置:行(all2all)落 4 卡 fullmesh 域内(221 GB/s),团队权重 allgather 允许跨域。跨域带宽按实测表自动随 W 查表:8卡 219/181、16卡 170/200、32卡 21/149(GB/s,all2all/allgather;未列出卡数取最近行)。带宽默认单向口径(全双工:耗时=单向发送量÷每方向带宽);若为双向聚合实测,请在硬件区「卡间带宽口径-方向」切换。</b>单位:二进制(MiB/GiB),带宽 GB/s(十进制),FLOPs TFLOPs。</div>
+</header>
+<main>
+<aside id="cfg-panel"></aside>
+<div id="results">
+  <div id="warnbox" class="warnbox"></div>
+
+  <section class="panel" id="p-valid">
+    <h2>① 约束校验与 (G,P) 候选推荐</h2>
+    <div id="valid-notes"></div>
+    <div id="cand"></div>
+  </section>
+
+  <section class="panel" id="p-topo">
+    <h2>② 部署拓扑图(P 行 × G 列)</h2>
+    <div class="svgwrap" id="topo"></div>
+    <div class="lgd" id="topo-legend"></div>
+    <div id="flow"></div>
+  </section>
+
+  <section class="panel" id="p-hbm">
+    <h2>③ 单卡 HBM 占用</h2>
+    <div id="hbm"></div>
+    <details class="calc"><summary>计算过程</summary><pre id="hbm-f"></pre></details>
+  </section>
+
+  <section class="panel" id="p-comp">
+    <h2>④ 计算量与计算耗时(每卡)</h2>
+    <div id="comp"></div>
+    <details class="calc"><summary>计算过程</summary><pre id="comp-f"></pre></details>
+  </section>
+
+  <section class="panel" id="p-comm">
+    <h2>⑤ 通信量与通信耗时(每卡)</h2>
+    <div id="comm"></div>
+    <div id="groupbw"></div>
+    <details class="calc"><summary>计算过程(含掩盖窗口分析)</summary><pre id="comm-f"></pre></details>
+  </section>
+
+  <section class="panel" id="p-step">
+    <h2>⑥ Step 汇总与 E2E</h2>
+    <div id="step"></div>
+    <div class="bar" id="stepbar"></div>
+    <div class="lgd" id="steplgd"></div>
+    <details class="calc"><summary>计算过程</summary><pre id="step-f"></pre></details>
+  </section>
+
+  <section class="panel" id="p-snap">
+    <h2>⑦ 多快照对比(命名保存 / 点击载入)</h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <input id="snap-name" type="text" placeholder="快照名称(留空=自动命名)" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:13px;width:250px">
+      <button id="snap-save">保存快照</button>
+      <button class="sec" id="snap-export">导出 JSON</button>
+      <button class="danger" id="snap-clear">清空</button>
+    </div>
+    <div class="note">「载入」将覆盖当前全部配置并重算(页面切换为该快照的建模数据)——请先保存当前配置。快照存储于浏览器 localStorage。</div>
+    <div id="snap-table"></div>
+    <details class="calc"><summary>导出内容</summary><pre id="snap-export-view" style="white-space:pre-wrap"></pre></details>
+  </section>
+
+  <section class="panel" id="p-self">
+    <h2>⑧ 内置数值自检(默认配置 vs 手算基准)</h2>
+    <button class="sec" id="sc-run">运行自检</button>
+    <div id="sc-out"></div>
+    <div class="note">基准来自对齐文档《MHMoE 团队网格并行设计》与逐层手算(MAGI-2 结构 / MXFP4+MXFP8 / S=0.4M / W=8 (4,2) / 950PR:行=fullmesh 域内 all2all 221,团队 gather 跨域 181(实测表),Ulysses 对端混合 同域 3×221 + 跨域 4×219(实测表),单向口径)。</div>
+  </section>
+</div>
+</main>
+
+<script id="calc-core">
+"use strict";
+const KIB=1024,MIB=1024*1024,GIB=1024*1024*1024;
+function qbytes(q){return q==="mxfp4"?0.5:q==="mxfp8"?1+1/32:2}
+function qtier(q){return q==="mxfp4"?"fp4":q==="mxfp8"?"fp8":"fp16"}
+function qabits(q){return q==="mxfp4"?4:q==="mxfp8"?8:16}
+function fmtB(b){const a=Math.abs(b);if(a<KIB)return b.toFixed(0)+" B";if(a<MIB)return (b/KIB).toFixed(1)+" KiB";if(a<GIB)return (b/MIB).toFixed(2)+" MiB";if(a<1024*GIB)return (b/GIB).toFixed(3)+" GiB";return (b/(1024*GIB)).toFixed(3)+" TiB"}
+function fmtF(f){const a=Math.abs(f);if(a>=1e15)return (f/1e15).toFixed(2)+" PFLOPs";if(a>=1e12)return (f/1e12).toFixed(2)+" TFLOPs";if(a>=1e9)return (f/1e9).toFixed(2)+" GFLOPs";return f.toFixed(0)}
+function fmtT(s){if(s<0) return "0";if(s<1e-3)return (s*1e6).toFixed(1)+" µs";if(s<1)return (s*1e3).toFixed(2)+" ms";if(s<120)return s.toFixed(2)+" s";return (s/60).toFixed(1)+" min"}
+function fmtN(x,n=2){return x.toLocaleString("en-US",{maximumFractionDigits:n})}
+function gcd(a,b){while(b){[a,b]=[b,a%b]}return a}
+function divisors(n){const r=[];for(let i=1;i<=n;i++)if(n%i===0)r.push(i);return r}
+const INTER_BW={8:{a2a:219,ag:181},16:{a2a:170,ag:200},32:{a2a:21,ag:149}};
+function interBwOf(W){const keys=Object.keys(INTER_BW).map(Number).sort((a,b)=>a-b);for(const k of keys)if(k===W)return{W:k,a2a:INTER_BW[k].a2a,ag:INTER_BW[k].ag,exact:true};let best=keys[0];for(const k of keys)if(Math.abs(k-W)<Math.abs(best-W)||(Math.abs(k-W)===Math.abs(best-W)&&k>best))best=k;return{W:best,a2a:INTER_BW[best].a2a,ag:INTER_BW[best].ag,exact:false}}
+
+function defaultConfig(){
+ return {
+  hidden:3072,num_layers:40,moe_layers:36,mm_layers:4,
+  moe_heads:12,experts_per_head:256,expert_ffn_dim:1280,topk:6,moe_d_head_ovr:0,
+  attn_q_heads:24,attn_kv_heads:24,attn_head_dim:128,mhc_streams:4,
+  dense_ffn_ovr:0,extra_weights_gib:0.24,
+  world_size:8,head_groups:4,ring_depth:1,window_mode:"attention",placement:"canonical",denoise_steps:100,
+  moe_mode:"teamgrid",rotate_granularity:"group",rotate_kernel_eff:1.0,flow_show_ulysses:"off",flow_show_h2d:"off",flow_h2d_scope:"routed",ulysses_mode:"all2all",
+  quant_routed:"mxfp4",quant_shared:"mxfp8",quant_other:"bf16",act_attn_bits:16,
+  hbm_gb:128,tflops_fp16:432,tflops_fp8:864,tflops_fp4:1728,compute_util:0.70,
+  bw_mode:"measured",bw_dir:"unidir",bw_a2a_meas:221,bw_ag_meas:200,bw_a2a_theo:260,bw_ag_theo:240,bw_util:0.8,
+  h2d_lanes:8,h2d_gbps:32,h2d_util:0.8,
+  cards_per_domain:4,bw_inter_mode:"auto",bw_inter_a2a_gb:219,bw_inter_ag_gb:181,k_max:1024,
+  cards_per_machine:16,bw_p2p_in_gb:200,bw_p2p_x_gb:20,
+  seq_len:400000,attn_stage_pct:0.30,attn_time_manual:0,moe_time_manual:0,act_peak_manual:0
+ }
+}
+
+function rankOf(placement,G,P,cd,g,p){
+ if(placement==="canonical"||!(cd>0)||cd%P!==0) return p*G+g;
+ const tpd=Math.floor(cd/P);
+ const D=Math.floor(g/tpd),slot=g%tpd;
+ return D*cd+slot*P+p
+}
+function groupSpans(ranks,cd){if(!(cd>0))return false;const d=Math.floor(ranks[0]/cd);return ranks.some(r=>Math.floor(r/cd)!==d)}
+function legsOf(ranks,cd,rep){if(!(cd>0)||ranks.length<2)return{same:Math.max(0,ranks.length-1),cross:0};const d=Math.floor(rep/cd);let same=0,cross=0;for(const r of ranks){if(r===rep)continue;if(Math.floor(r/cd)===d)same++;else cross++}return{same,cross}}
+function collTime(bytes,legs,bwIntra,bwInter){const n=legs.same+legs.cross;if(n<=0)return 0;if(legs.cross===0)return bytes/bwIntra;return Math.max(bytes*legs.same/n/bwIntra,bytes*legs.cross/n/bwInter)}
+
+function computeModel(cfg){
+ const F={hbm:[],comp:[],comm:[],step:[]};
+ const c=cfg;
+ const H=c.moe_heads,E=c.experts_per_head,W=c.world_size,G=c.head_groups;
+ const P=Math.max(1,Math.round(W/G));
+ const h=H/G;
+ const dHead=c.moe_d_head_ovr>0?c.moe_d_head_ovr:Math.floor(c.hidden/H);
+ const ffn=c.dense_ffn_ovr>0?c.dense_ffn_ovr:Math.max(128,Math.floor(c.hidden*8/3/128)*128);
+ const sFfn=c.expert_ffn_dim;
+ const streams=c.mhc_streams;
+ const S=c.seq_len;
+ const Sloc=S/W,Steam=S/P;
+ const denseLayers=Math.max(0,c.num_layers-c.moe_layers);
+ const notes=[];
+ if(H%G!==0)notes.push(`G=${G} 不整除 H=${H}:头组划分非法(需 G|H)。`);
+ if(W%G!==0)notes.push(`G=${G} 不整除 W=${W}:W=G×P 不成立。`);
+ const hE=h*E;
+ if(P>1&&hE%P!==0)notes.push(`h·E=${hE} 不能被 P=${P} 整除:需 pad 或调整 G。`);
+ const residentE=H*E/W;
+ if(!Number.isInteger(residentE))notes.push(`H·E/W=${(H*E/W).toFixed(1)} 非整数:每卡专家份数不均匀,需 pad。`);
+ if(hE>c.k_max)notes.push(`h·E=${hE} 超过 kernel 组数上限 K_max=${c.k_max}(NPU grouped-matmul 约束)`);
+ if(c.attn_q_heads%W!==0||c.attn_kv_heads%W!==0)notes.push(`attention 头数(Q=${c.attn_q_heads},KV=${c.attn_kv_heads})不能被 W=${W} 整除:Ulysses SP${W} 非法(现有校验要求 Q/KV 头 % (TP×SP)==0)。工具仍按字节模型估算流量仅供参考;实际部署需换 W(如 2×${W/2} 副本 DP/CFG)或 TP×SP 整除组合`);
+ if(c.cards_per_domain>0&&c.cards_per_domain%P!==0&&c.placement==="teamdomain")notes.push(`每域卡数 ${c.cards_per_domain} 不能被 P=${P} 整除,团队域内放置退化为规范映射。`);
+
+ const eff={fp16:c.tflops_fp16*1e12*c.compute_util,fp8:c.tflops_fp8*1e12*c.compute_util,fp4:c.tflops_fp4*1e12*c.compute_util};
+ const effA2A=(c.bw_mode==="theoretical"?c.bw_a2a_theo*c.bw_util:c.bw_a2a_meas)*1e9;
+ const effAG=(c.bw_mode==="theoretical"?c.bw_ag_theo*c.bw_util:c.bw_ag_meas)*1e9;
+ const interA2A=(c.bw_inter_mode==="auto"?interBwOf(W).a2a:(c.bw_inter_a2a_gb>0?c.bw_inter_a2a_gb:219))*1e9;
+ const interAG=(c.bw_inter_mode==="auto"?interBwOf(W).ag:(c.bw_inter_ag_gb>0?c.bw_inter_ag_gb:181))*1e9;
+ const interSrc=c.bw_inter_mode==="auto"?(interBwOf(W).exact?`实测表 W=${W} 行`:`最近行 W=${interBwOf(W).W}(W=${W} 未实测,平局取更大卡数行)`):"手动输入";
+ if(c.bw_inter_mode==="auto"&&!interBwOf(W).exact)notes.push(`W=${W} 无跨域实测带宽,取最近行 W=${interBwOf(W).W}(8卡:219/181,16卡:170/200,32卡:21/149)`);
+ if(c.bw_inter_mode!=="auto"){if(!(c.bw_inter_a2a_gb>0))notes.push("手动模式:跨域 all2all=0,按同域带宽计");if(!(c.bw_inter_ag_gb>0))notes.push("手动模式:跨域 allgather=0,按同域带宽计")}
+ const h2dEff=c.h2d_lanes*c.h2d_gbps/8*c.h2d_util*1e9;
+
+ const qbR=qbytes(c.quant_routed),qbS=qbytes(c.quant_shared),qbO=qbytes(c.quant_other);
+ const actMoeBits=qabits(c.quant_routed),actAttnB=c.act_attn_bits/8;
+
+ const expertParams=3*dHead*sFfn;
+ const expertBytesR=expertParams*qbR;
+ const routedResidentPerLayer=residentE*expertBytesR;
+ const bankBytes=hE*expertBytesR;
+ const ringBytes=c.ring_depth*bankBytes;
+ const routerBytesPerLayer=h*E*dHead*4+h*E*8;
+
+ const q=c.attn_q_heads,kv=c.attn_kv_heads,hd=c.attn_head_dim,hidden=c.hidden;
+ const attnParamsStd=((q+2*kv)*hd+q)*hidden+hidden*q*hd;
+ const attnBytesStd=attnParamsStd*qbO;
+ const attnBytesMm=3*attnBytesStd;
+ const denseMlpParams=3*(2*ffn*hidden+hidden*ffn);
+ const denseMlpBytes=denseMlpParams*qbO;
+ const splitMergeBytes=2*hidden*hidden*qbO;
+ const sharedParams=4*(2*sFfn*hidden+hidden*sFfn);
+ const sharedBytes=sharedParams*qbS;
+ const mhcBytesNm1=2*streams*hidden*(2*streams+streams*streams)*4+streams*hidden*4*1;
+ const mhcBytesNm3=2*streams*hidden*(2*streams+streams*streams)*4+streams*hidden*4*3;
+
+ const rotActive=c.moe_mode==="rotate";
+ const kernEff=rotActive&&c.rotate_kernel_eff>0?c.rotate_kernel_eff:1;
+ const cpm=c.cards_per_machine>0?c.cards_per_machine:W;
+ const rotStageBank=rotActive?(c.rotate_granularity==="head"?bankBytes/h:bankBytes):bankBytes;
+ const ringBytesEff=rotActive?2*rotStageBank:c.ring_depth*bankBytes;
+ const perMoELayerHBM=routedResidentPerLayer+sharedBytes+splitMergeBytes+attnBytesStd+mhcBytesNm1+routerBytesPerLayer;
+ const perDenseLayerHBM=attnBytesMm+denseMlpBytes+mhcBytesNm3;
+ const extraBytes=c.extra_weights_gib*GIB;
+ const staticTotal=c.moe_layers*perMoELayerHBM+denseLayers*perDenseLayerHBM+extraBytes+ringBytesEff;
+
+ F.hbm.push(`单expert参数 = 3×d_head×FFN = 3×${dHead}×${sFfn} = ${fmtN(expertParams,0)};routed 字节/参数 = ${qbR.toFixed(5)} B(w4a4: 0.5 B)`);
+ F.hbm.push(`每卡常驻 routed/层 = H·E/W × 单expert字节 = ${H}×${E}/${W} × ${fmtN(expertBytesR,0)} B = ${fmtB(routedResidentPerLayer)}`);
+ F.hbm.push(`bank(团队完整专家库) = h·E × 单expert字节 = ${h}×${E} × ${fmtN(expertBytesR,0)} = ${fmtB(bankBytes)};ring = ${rotActive?`轮转双缓冲 2×阶段bank(${fmtB(rotStageBank)})`:`d=${c.ring_depth}`} → ${fmtB(ringBytesEff)}`);
+ F.hbm.push(`shared 专家/层 = 4×(2×${sFfn}×${hidden}+${hidden}×${sFfn}) × ${qbS.toFixed(5)} B = ${fmtB(sharedBytes)}`);
+ F.hbm.push(`attention 标准/多模态层权重 = ${fmtB(attnBytesStd)} / ${fmtB(attnBytesMm)}(bf16=2 B)`);
+ F.hbm.push(`MoE 层非 routed 其余(split+merge=${fmtB(splitMergeBytes)},mHC=${fmtB(mhcBytesNm1)},router=${fmtB(routerBytesPerLayer)})`);
+ F.hbm.push(`每 MoE 层合计 = ${fmtB(perMoELayerHBM)};每 dense 层合计 = ${fmtB(perDenseLayerHBM)}`);
+ F.hbm.push(`静态合计 = ${c.moe_layers}×${fmtB(perMoELayerHBM)} + ${denseLayers}×${fmtB(perDenseLayerHBM)} + 额外 ${fmtB(extraBytes)} + ring ${fmtB(ringBytesEff)} = ${fmtB(staticTotal)} = ${(staticTotal/GIB).toFixed(2)} GiB`);
+
+ const routedFlops=h*Steam*c.topk*6*dHead*sFfn;
+ const sharedFlops=Sloc*12*sFfn*hidden;
+ const smFlops=Sloc*4*hidden*hidden;
+ const mhcFlops=Sloc*2*2*streams*hidden*(2*streams+streams*streams);
+ const denseFlops=Sloc*6*ffn*hidden;
+ const tRouted=routedFlops/eff[qtier(c.quant_routed)]/kernEff;
+ const tShared=sharedFlops/eff[qtier(c.quant_shared)];
+ const tSM=smFlops/eff.fp16;
+ const tMhc=mhcFlops/eff.fp16;
+ const tDense=denseFlops/eff.fp16;
+ let moeLayerCompute=tRouted+tShared+tSM+tMhc;
+ let moeManual=false;
+ if(c.moe_time_manual>0){moeLayerCompute=c.moe_time_manual/1e3;moeManual=true}
+ const denseLayerCompute=tDense+tMhc;
+ const moePrecise=c.moe_layers*moeLayerCompute+denseLayers*denseLayerCompute;
+ let attnPerLayer,attnTotal,attnManual=false;
+ if(c.attn_time_manual>0){attnPerLayer=c.attn_time_manual/1e3;attnTotal=attnPerLayer*c.num_layers;attnManual=true}
+ else{attnTotal=moePrecise*c.attn_stage_pct/(1-c.attn_stage_pct);attnPerLayer=attnTotal/c.num_layers}
+
+ F.comp.push(`routed/层 = h×(S/P)×topk×6×d_head×FFN = ${h}×${fmtN(Steam,0)}×${c.topk}×6×${dHead}×${sFfn} = ${fmtF(routedFlops)};÷ FP4 有效算力 ${fmtN(eff.fp4/1e12,1)} TFLOPS = ${fmtT(tRouted)}`);
+ F.comp.push(`shared/层 = (S/W)×12×${sFfn}×${hidden} = ${fmtN(Sloc,0)}×${fmtN(12*sFfn*hidden,0)} = ${fmtF(sharedFlops)};÷ FP8 有效 ${fmtN(eff.fp8/1e12,1)} = ${fmtT(tShared)}`);
+ F.comp.push(`split+merge/层 = (S/W)×4×hidden² = ${fmtF(smFlops)};÷ FP16 有效 ${fmtN(eff.fp16/1e12,1)} = ${fmtT(tSM)}`);
+ F.comp.push(`mHC/层 ≈ (S/W)×4×streams×hidden×(2s+s²) = ${fmtF(mhcFlops)} → ${fmtT(tMhc)}(FP16 档)`);
+ F.comp.push(`dense 层 MLP = (S/W)×6×${ffn}×${hidden} = ${fmtF(denseFlops)} → ${fmtT(tDense)}`);
+ if(moeManual)F.comp.push(`⚠ MoE 阶段耗时已用手动实测 ${c.moe_time_manual} ms/层 覆盖分析值`);
+ F.comp.push(`MoE 层小计 ${fmtT(moeLayerCompute)}×${c.moe_layers} + dense 层 ${fmtT(denseLayerCompute)}×${denseLayers} = MoE 精确合计 ${fmtT(moePrecise)}`);
+ if(attnManual)F.comp.push(`⚠ attention 阶段已用手动实测 ${c.attn_time_manual} ms/层 覆盖 30% 预估`);
+ else F.comp.push(`attention 预估 = MoE合计×pct/(1−pct) = ${fmtT(moePrecise)}×${c.attn_stage_pct}/(1−${c.attn_stage_pct}) = ${fmtT(attnTotal)}(每层 ${fmtT(attnPerLayer)})`);
+
+ const dirF=c.bw_dir==="bidir"?2:1;
+ const ulyssesAG=c.ulysses_mode==="allgather";
+ const ulyssesSendB=(W-1)/W*Sloc*(2*q+2*kv)*hd*actAttnB;
+ const agRecvB=(W-1)*Sloc*hidden*actAttnB;
+ const agOutSendB=(W-1)/W*Sloc*q*hd*actAttnB;
+ const agPeak=S*hidden*actAttnB;
+ const dispatchSendB=2*(G-1)/G*Sloc*H*dHead*(actMoeBits/8);
+ const gatherSendB=(P-1)*routedResidentPerLayer;
+
+ const teamRanks=Array.from({length:P},(_,p)=>rankOf(c.placement,G,P,c.cards_per_domain,0,p));
+ const row0=Array.from({length:G},(_,g)=>rankOf(c.placement,G,P,c.cards_per_domain,g,0));
+ const allRanks=Array.from({length:W},(_,i)=>i);
+ const legsTeam=legsOf(teamRanks,c.cards_per_domain,teamRanks[0]);
+ const legsRow=legsOf(row0,c.cards_per_domain,row0[0]);
+ const legsUly=legsOf(allRanks,c.cards_per_domain,0);
+
+ const tUlyssesAG_in=ulyssesAG?collTime(agRecvB*dirF,legsUly,effAG,interAG):0;
+ const tUlyssesAG_out=ulyssesAG?collTime(agOutSendB*dirF,legsUly,effA2A,interA2A):0;
+ const tUlysses=ulyssesAG?tUlyssesAG_in+tUlyssesAG_out:collTime(ulyssesSendB*dirF,legsUly,effA2A,interA2A);
+ const tDispatch=rotActive?0:collTime(dispatchSendB*dirF,legsRow,effA2A,interA2A);
+ const tGather=rotActive?0:collTime(gatherSendB*dirF,legsTeam,effAG,interAG);
+ let windowPerLayer=0;
+ if(c.window_mode!=="none")windowPerLayer=attnPerLayer+(c.window_mode==="attention_moe"?moeLayerCompute:0);
+ const gatherExposure=rotActive?0:Math.max(0,tGather-windowPerLayer);
+ let rot=null;
+ if(rotActive){
+   const stages=c.rotate_granularity==="head"?H:G;
+   const ownStages=c.rotate_granularity==="head"?h:1;
+   const shard=rotStageBank/P;
+   const grpOfStage=j=>c.rotate_granularity==="head"?Math.floor(j/h):j;
+   const bwP2PIn=c.bw_p2p_in_gb*1e9,bwP2PX=c.bw_p2p_x_gb*1e9;
+   const tAGStage=(P-1)*shard/(P<=cpm?effAG:interAG);
+   const segs=[];let p2pSame=0,p2pCross=0,tP2P=0,acc=0;
+   for(let j=0;j<stages;j++){
+     const isOwn=j<ownStages;
+     const cross=!isOwn&&Math.floor(grpOfStage(j)*P/cpm)>0;
+     const tp=isOwn?0:shard/(cross?bwP2PX:bwP2PIn);
+     if(!isOwn){if(cross)p2pCross++;else p2pSame++;tP2P+=tp;}
+     segs.push({j,isOwn,cross,tP2P:tp,tAG:tAGStage,start:acc,end:acc+tp+tAGStage});
+     acc+=tp+tAGStage;
+   }
+   const tChain=acc;
+   const rotComp=tRouted;
+   const exposure=Math.max(0,tChain-windowPerLayer-rotComp);
+   rot={active:true,granularity:c.rotate_granularity,stageBank:rotStageBank,stages,ownStages,shard,
+     p2pRecv:(stages-ownStages)*shard,p2pSend:ownStages*(G-1)*shard,
+     agRecv:stages*(P-1)*shard,agSend:stages*shard,
+     p2pSame,p2pCross,tChain,tP2P,tAG:stages*tAGStage,tCompStage:rotComp/stages,segs,rotComp,exposure,ringBytes:ringBytesEff,
+     bwP2PIn:bwP2PIn/1e9,bwP2PX:bwP2PX/1e9,agBW:(P<=cpm?effAG:interAG)/1e9};
+ }
+ const ulyssesTotal=c.num_layers*tUlysses;
+ const ulyssesWirePerLayer=ulyssesAG?agRecvB+agOutSendB:ulyssesSendB;
+ const dispatchTotal=rotActive?0:c.moe_layers*tDispatch;
+ const gatherExposureTotal=rotActive?c.moe_layers*(rot?rot.exposure:0):c.moe_layers*gatherExposure;
+ const commWireTotal=rotActive
+    ?c.num_layers*ulyssesWirePerLayer+c.moe_layers*(rot.p2pSend+rot.agSend)
+    :c.num_layers*ulyssesWirePerLayer+c.moe_layers*dispatchSendB+c.moe_layers*gatherSendB;
+
+ if(ulyssesAG){
+  F.comm.push(`[allgather 模式] 输入: hidden allgather,每卡接收 = (W−1)×(S/W)×hidden×字节 = ${W-1}×${fmtN(Sloc,0)}×${hidden}×${c.act_attn_bits/8} B = ${fmtB(agRecvB)};走 allgather 带宽(${(interAG/1e9).toFixed(0)} GB/s 跨域)→ ${fmtT(tUlyssesAG_in)}`);
+  F.comm.push(`[allgather 模式] 输出: attention 输出 all2all,发送量 = (W−1)/W×(S/W)×H_Q×hd×字节 = ${fmtB(agOutSendB)};走 all2all 带宽(${(interA2A/1e9).toFixed(0)} GB/s 跨域)→ ${fmtT(tUlyssesAG_out)}`);
+  F.comm.push(`[allgather 模式] 合计通信耗时 = ${fmtT(tUlysses)}(vs 传统 all2all ${fmtT(collTime(ulyssesSendB*dirF,legsUly,effA2A,interA2A))});峰值激活 +${fmtB(agPeak)}(全序列 hidden,瞬态,违背 SP 降激活)`);
+ } else {
+  F.comm.push(`Ulysses 每层(两次 all2all:去程 QKV 融合一次占头宽 3/4,回程输出占 1/4):发送量 = (W−1)/W×(S/W)×(2Q+2KV)×hd×字节 = ${(W-1)}/${W}×${fmtN(Sloc,0)}×${(2*q+2*kv)*hd}×${c.act_attn_bits/8} B = ${fmtB(ulyssesSendB)}(接收相等)。对端分布:同域 ${legsUly.same}/跨域 ${legsUly.cross} → 耗时 = max(同域份÷${(effA2A/1e9).toFixed(0)}, 跨域份÷${(interA2A/1e9).toFixed(0)}) = ${fmtT(tUlysses)}`);
+ }
+ F.comm.push(`行 dispatch+undispatch 每层(两次交换,各发一份):发送量 = 2×(G−1)/G×(S/W)×H×d_head×a字节 = 2×${(G-1)}/${G}×${fmtN(Sloc,0)}×${H}×${dHead}×${(actMoeBits/8)} B = ${fmtB(dispatchSendB)}(接收相等)。对端分布:同域 ${legsRow.same}/跨域 ${legsRow.cross}${legsRow.cross===0?"(行落 fullmesh 域内,走 "+(effA2A/1e9).toFixed(0)+" GB/s)":"(跨域对端走 "+(interA2A/1e9).toFixed(0)+" GB/s,all2all 急速降速)"} = ${fmtT(tDispatch)}`);
+ F.comm.push(`团队 gather 每层:发送量 = (P−1)×每卡常驻 = ${P-1}×${fmtB(routedResidentPerLayer)} = ${fmtB(gatherSendB)}(接收相等)。对端分布:同域 ${legsTeam.same}/跨域 ${legsTeam.cross}${legsTeam.cross===0?"(域内 "+(effAG/1e9).toFixed(0)+" GB/s)":"(跨域 allgather "+(interAG/1e9).toFixed(0)+" GB/s,轻微降速)"} = ${fmtT(tGather)}`);
+ F.comm.push(`掩盖窗口(模式=${c.window_mode}) = ${fmtT(windowPerLayer)};${rotActive?"轮转链需求 "+fmtT(rot.tChain)+"(可藏于窗口+计算 "+fmtT(windowPerLayer+tRouted)+") → 每层暴露 "+fmtT(rot.exposure):"gather 需求 "+fmtT(tGather)+" → 每层暴露 "+fmtT(gatherExposure)}`);
+ if(rot){
+  F.comm.push(`[轮转] 机制:P2P 只传分片 + 组内 AG 拼装(组=连续 ${P} 卡段);阶段=${rot.stages}(${rot.granularity==="group"?"头组":"单头"}),阶段bank=${fmtB(rot.stageBank)},分片=${fmtB(rot.shard)}`);
+  F.comm.push(`[轮转] 每卡每层通信量:P2P 收 ${fmtB(rot.p2pRecv)}(机内 ${rot.p2pSame} 阶段@${rot.bwP2PIn.toFixed(0)} / 跨机 ${rot.p2pCross}@${rot.bwP2PX.toFixed(0)} GB/s)+ 供源发 ${fmtB(rot.p2pSend)};组内 AG 收 ${fmtB(rot.agRecv)} / 发 ${fmtB(rot.agSend)}(@${rot.agBW.toFixed(0)} GB/s);接收合计 = (W−1)/P×头组bank = ${fmtB((W-1)*rotStageBank/P)}`);
+  F.comm.push(`[轮转] 通信链 = ${rot.ownStages}×AG(自有,无 P2P,藏于 attention)+ ${rot.stages-rot.ownStages}×(P2P+AG) = ${fmtT(rot.tChain)};计算 = ${fmtT(rot.rotComp)}(含 kernel 效率 ${kernEff});流水暴露 = max(0, ${fmtT(rot.tChain)} − ${fmtT(windowPerLayer)} − ${fmtT(rot.rotComp)}) = ${fmtT(rot.exposure)}`);
+  F.comm.push(`[轮转] 通信发送量合计/卡/step = ${c.num_layers}×${fmtB(ulyssesSendB)} + ${c.moe_layers}×(${fmtB(rot.p2pSend)}+${fmtB(rot.agSend)}) = ${fmtB(commWireTotal)}`);
+ } else {
+  F.comm.push(`通信发送量合计/卡/step = ${c.num_layers}×${fmtB(ulyssesSendB)} + ${c.moe_layers}×${fmtB(dispatchSendB)} + ${c.moe_layers}×${fmtB(gatherSendB)} = ${fmtB(commWireTotal)}`);
+ }
+
+ const stepTime=moePrecise+attnTotal+ulyssesTotal+dispatchTotal+gatherExposureTotal;
+ const e2e=stepTime*c.denoise_steps;
+
+ F.step.push(`step = MoE精确 ${fmtT(moePrecise)} + attention ${fmtT(attnTotal)} + Ulysses(暴露) ${fmtT(ulyssesTotal)} + ${rotActive?"轮转链暴露 "+fmtT(gatherExposureTotal):"dispatch(暴露) "+fmtT(dispatchTotal)+" + gather暴露 "+fmtT(gatherExposureTotal)} = ${fmtT(stepTime)}`);
+ F.step.push(`E2E = step × 去噪步数 = ${fmtT(stepTime)} × ${c.denoise_steps} = ${fmtT(e2e)}`);
+
+ const streamsBuf=Sloc*streams*hidden*actAttnB;
+ const qkvOut=4*S*(q/W)*hd*actAttnB;
+ const moeIO=2*Steam*h*dHead*(actMoeBits/8)+Sloc*H*dHead*(actMoeBits/8);
+ const expertInterFull=h*Steam*c.topk*sFfn*(actMoeBits/8);
+ const actPeakAuto=3.5*streamsBuf+qkvOut+moeIO+0.25*expertInterFull+(ulyssesAG?agPeak:0);
+ const actPeak=c.act_peak_manual>0?c.act_peak_manual*GIB:actPeakAuto;
+ const peakTotal=staticTotal+actPeak;
+ const hbmUtil=peakTotal/(c.hbm_gb*1e9);
+ if(ulyssesAG)F.hbm.push(`[allgather 模式] 峰值激活增加: 全序列 hidden ${fmtB(agPeak)}(瞬态,投影完成后释放;分块 allgather 可降至 ~${fmtB(agPeak/8)} + QKV)`);
+ F.hbm.push(`激活峰值自动估算 = 3.5×streams缓冲(${fmtB(streamsBuf)}) + QKV/out(${fmtB(qkvOut)}) + MoE IO(${fmtB(moeIO)}) + 0.25×专家中间全量(${fmtB(expertInterFull)})${ulyssesAG?` + allgather hidden(${fmtB(agPeak)})`:""} = ${fmtB(actPeakAuto)}`);
+ F.hbm.push(`峰值合计 = 静态 ${fmtB(staticTotal)} + 激活 ${fmtB(actPeak)} = ${fmtB(peakTotal)} = ${(peakTotal/GIB).toFixed(2)} GiB → HBM ${c.hbm_gb} GB 占用 ${(hbmUtil*100).toFixed(1)}%`);
+
+ const routerModelTotal=H*E*dHead*4*c.moe_layers+H*E*8*c.moe_layers;
+ const modelTotal=H*E*expertBytesR*c.moe_layers
+   +(sharedBytes+splitMergeBytes+attnBytesStd+mhcBytesNm1)*c.moe_layers
+   +(attnBytesMm+denseMlpBytes+mhcBytesNm3)*denseLayers+extraBytes+routerModelTotal;
+ const loadTime=peakTotal/h2dEff;
+
+ const cands=[];
+ for(const g of divisors(gcd(H,W))){
+   const p=W/g,hh=H/g,hhee=hh*E;
+   const f0=hhee%p===0,f1=hhee<=c.k_max,f2=rotActive?!(cpm>0)||p<=cpm:!(c.cards_per_domain>0)||g<=c.cards_per_domain;
+   const resid=H*E/W*expertBytesR;
+   const bank=hhee*expertBytesR;
+   let gath,tg;
+   if(rotActive){
+     gath=(W-1)*bank/p;
+     const stageBankC=c.rotate_granularity==="head"?bank/hh:bank;
+     const stagesC=c.rotate_granularity==="head"?H:g;
+     const ownC=c.rotate_granularity==="head"?hh:1;
+     const shardC=stageBankC/p;
+     let tp=0;
+     for(let j=ownC;j<stagesC;j++){
+       const gr=c.rotate_granularity==="head"?Math.floor(j/hh):j;
+       const cross=Math.floor(gr*p/cpm)>0;
+       tp+=shardC/(cross?c.bw_p2p_x_gb*1e9:c.bw_p2p_in_gb*1e9);
+     }
+     const agC=(p-1)*shardC/(p<=cpm?effAG:interAG);
+     tg=ownC*agC+tp+(stagesC-ownC)*agC;
+   }else{
+     gath=(p-1)*resid;
+     const teamRanksC=Array.from({length:p},(_,pi)=>rankOf(c.placement,g,p,c.cards_per_domain,0,pi));
+     const legsC=legsOf(teamRanksC,c.cards_per_domain,teamRanksC[0]);
+     tg=collTime(gath*dirF,legsC,effAG,interAG);
+   }
+   const staticT=c.moe_layers*(resid+sharedBytes+splitMergeBytes+attnBytesStd+mhcBytesNm1+routerBytesPerLayer)+denseLayers*perDenseLayerHBM+extraBytes+(rotActive?2*bank:c.ring_depth*bank);
+   const f3=(staticT+actPeak)/(c.hbm_gb*1e9)<=0.9;
+   const compC=hh*(S/p)*c.topk*6*dHead*sFfn/eff[qtier(c.quant_routed)]/kernEff;
+   const f4=windowPerLayer>0&&c.window_mode!=="none"?(rotActive?tg<=windowPerLayer+compC:tg<=windowPerLayer):true;
+   const ok=f0&&f1&&f2&&f3&&f4;
+   cands.push({G:g,P:p,h:hh,hE:hhee,f0,f1,f2,f3,f4,ok,bank,gath,tg,staticGiB:staticT/GIB});
+ }
+ const feasible=cands.filter(x=>x.ok&&x.P===1);
+ const feasibleP=cands.filter(x=>x.ok&&x.P>1);
+ let rec=null;
+ if(feasible.length)rec=feasible[0];
+ else if(feasibleP.length)rec=feasibleP.sort((a,b)=>a.P-b.P||b.G-a.G)[0];
+
+ const grid=[];
+ for(let p=0;p<P;p++)for(let g=0;g<G;g++){
+   const r=rotActive?g*P+p:rankOf(c.placement,G,P,c.cards_per_domain,g,p);
+   grid.push({g,p,rank:r,domain:c.cards_per_domain>0?Math.floor(r/c.cards_per_domain):0,
+     machine:cpm>0?Math.floor(r/cpm):0,
+     heads:`heads [${g*h}, ${Math.min((g+1)*h,H)})`,
+     rows:`行 [${p*hE/P}, ${Math.min((p+1)*hE/P,hE)}) / ${hE}`,
+     resMiB:routedResidentPerLayer/MIB});
+ }
+
+ return {derived:{H,E,W,G,P,h,dHead,ffn,sFfn,streams,S,Sloc,Steam,denseLayers,notes,moeMode:c.moe_mode},
+  weights:{expertBytesR,routedResidentPerLayer,bankBytes,ringBytes:ringBytesEff,ringTeamBytes:ringBytes,rotStageBank,routerBytesPerLayer,sharedBytes,splitMergeBytes,attnBytesStd,attnBytesMm,denseMlpBytes,mhcBytesNm1,mhcBytesNm3,perMoELayerHBM,perDenseLayerHBM,extraBytes,staticTotal,modelTotal,actPeak,actPeakAuto,peakTotal,hbmUtil,loadTime},
+  compute:{routedFlops,sharedFlops,smFlops,mhcFlops,denseFlops,tRouted,tShared,tSM,tMhc,tDense,moeLayerCompute,denseLayerCompute,moePrecise,attnPerLayer,attnTotal,effFP16:eff.fp16/1e12,effFP8:eff.fp8/1e12,effFP4:eff.fp4/1e12},
+  comm:{ulyssesSendB,ulyssesWirePerLayer,ulyssesAG,agRecvB,agOutSendB,agPeak,tUlyssesAG_in,tUlyssesAG_out,dispatchSendB,gatherSendB,bwDir:c.bw_dir,tUlysses,tDispatch,tGather,windowPerLayer,gatherExposure,ulyssesTotal,dispatchTotal,gatherExposureTotal,commWireTotal,
+   legsTeam,legsRow,legsUly,bwA2AIntra:effA2A/1e9,bwA2AInter:interA2A/1e9,bwAGIntra:effAG/1e9,bwAGInter:interAG/1e9,interSrc,
+   teamSpans:legsTeam.cross>0,rowSpans:legsRow.cross>0,ulySpans:legsUly.cross>0,h2dEff:h2dEff/1e9},
+  step:{stepTime,e2e},
+  cands,rec,grid,rot,F};
+}
+
+function selfCheck(){
+ const r=computeModel(defaultConfig());
+ const checks=[
+  ["每卡常驻 routed/层",r.weights.routedResidentPerLayer,188743680,0.005],
+  ["每 MoE 层 HBM",r.weights.perMoELayerHBM,353996298,0.005],
+  ["每 dense 层 HBM",r.weights.perDenseLayerHBM,682426368,0.01],
+  ["静态合计(GiB)",r.weights.staticTotal/GIB,15.006,0.01],
+  ["routed FLOPs/层",r.compute.routedFlops,7.077888e12,0.002],
+  ["routed 耗时/层(ms)",r.compute.tRouted*1e3,5.851,0.01],
+  ["MoE 层计算小计(ms)",r.compute.moeLayerCompute*1e3,16.188,0.01],
+  ["MoE 精确合计(ms)",r.compute.moePrecise*1e3,683.42,0.01],
+  ["attention 预估(ms)",r.compute.attnTotal*1e3,292.9,0.02],
+  ["Ulysses 发送量/层(B)",r.comm.ulyssesSendB,1075200000,0.002],
+  ["Ulysses 耗时/层(ms,对端混合 221/219)",r.comm.tUlysses*1e3,2.8055,0.005],
+  ["dispatch 发送量/层(B)",r.comm.dispatchSendB,115200000,0.002],
+  ["dispatch 耗时/层(ms,fullmesh 域内 221)",r.comm.tDispatch*1e3,0.5213,0.005],
+  ["gather 发送量/层(B)",r.comm.gatherSendB,188743680,0.002],
+  ["gather 耗时/层(ms,跨域 181)",r.comm.tGather*1e3,1.0428,0.005],
+  ["gather 暴露/层(ms)",r.comm.gatherExposure*1e3,0,0.001],
+  ["step 时长(ms)",r.step.stepTime*1e3,1107.34,0.01],
+  ["E2E(s)",r.step.e2e,110.734,0.01],
+  ["峰值 HBM(GiB)",r.weights.peakTotal/GIB,20.92,0.03]
+ ];
+ const rows=checks.map(([name,act,exp,tol])=>{
+   const ok=Math.abs(act-exp)<=Math.abs(exp)*tol+(tol<=0.001?1e-9:0);
+   return {name,act,exp,tol,ok}
+ });
+ return {rows,pass:rows.every(x=>x.ok)};
+}
+
+if(typeof module!=="undefined"&&module.exports){module.exports={computeModel,defaultConfig,selfCheck,fmtB,fmtF,fmtT,rankOf,groupSpans}}
+</script>
+
+<script>
+"use strict";
+const SCHEMA=[
+ {g:"模型结构(MAGI-2 preview)",items:[
+  {k:"hidden",l:"hidden size",def:3072},{k:"num_layers",l:"总层数",def:40},{k:"moe_layers",l:"MoE 层数",def:36},
+  {k:"mm_layers",l:"多模态层数(权重×3)",def:4,hint:"MAGI-2 为层 0,1,38,39"},
+  {k:"moe_heads",l:"MHMoE 头数 H",def:12},{k:"experts_per_head",l:"单头专家数 E",def:256},
+  {k:"expert_ffn_dim",l:"专家 FFN 维度",def:1280},{k:"topk",l:"top-k",def:6},
+  {k:"moe_d_head_ovr",l:"MoE 单头维度(0=自动 hidden/H)",def:0,hint:`自动 = ${256}`},
+  {k:"attn_q_heads",l:"attention Q 头",def:24},{k:"attn_kv_heads",l:"attention KV 头",def:24},
+  {k:"attn_head_dim",l:"attention head_dim",def:128},{k:"mhc_streams",l:"mHC streams",def:4},
+  {k:"dense_ffn_ovr",l:"dense FFN 维度(0=自动 ⌊h×8/3⌋₁₂₈)",def:0},
+  {k:"extra_weights_gib",l:"额外常驻权重(GiB)",def:0.24,hint:"MAGI-2 adapters"}]},
+ {g:"并行拓扑",items:[
+  {k:"world_size",l:"卡数 W",def:8},{k:"head_groups",l:"头组数 G",def:4,hint:"须 G|H 且 G|W;候选表见①"},
+  {k:"ring_depth",l:"ring 深度 d",def:1,hint:"d=1 即 t0 模式;每+1 增 bank×1 HBM"},
+  {k:"window_mode",l:"掩盖窗口模式",def:"attention",sel:[["attention","attention 时长"],["attention_moe","attention+MoE"],["none","无(全暴露)"]]},
+  {k:"placement",l:"rank 放置模式",def:"canonical",sel:[["canonical","fullmesh 行优先(推荐)"],["teamdomain","团队域内优先"]],hint:"canonical:行=连续段落域内(行 all2all 走 fullmesh),团队跨域 gather;teamdomain:团队落域内,行将跨域(all2all 降速)"},
+  {k:"denoise_steps",l:"去噪步数",def:100,hint:"E2E = step × N"},
+  {k:"moe_mode",l:"MoE 部署模式",def:"teamgrid",sel:[["teamgrid","团队网格(行 all2all + 团队 gather)"],["rotate","权重轮转(token 不动:P2P 分片 + 组内 AG)"]]},
+  {k:"rotate_granularity",l:"轮转粒度(rotate)",def:"group",sel:[["group","按头组(默认)"],["head","按单头"]]},
+  {k:"rotate_kernel_eff",l:"轮转 kernel 效率",def:1.0,hint:"≤1;分阶段小批 GEMM 效率折减,仅 rotate 模式"},
+  {k:"flow_show_ulysses",l:"流水图标注 Ulysses 通信",def:"off",sel:[["off","不标注(默认)"],["on","标注 QKV+输出 all2all"]]},
+  {k:"flow_show_h2d",l:"流水图标注 H2D offload",def:"off",sel:[["off","不标注(默认)"],["on","标注 H2D 权重流(整层粒度)"]]},
+  {k:"flow_h2d_scope",l:"H2D 数据范围",def:"routed",sel:[["routed","仅路由专家(默认)"],["all","含非路由(shared/attn/mHC)"]]},
+  {k:"ulysses_mode",l:"Ulysses SP 交换方式",def:"all2all",sel:[["all2all","QKV all2all(传统,默认)"],["allgather","hidden allgather + 本地QKV(跨机优化)"]]}]},
+ {g:"量化(分区)",items:[
+  {k:"quant_routed",l:"routed 专家权重",def:"mxfp4",sel:[["mxfp4","w4a4 MXFP4→FP4 档"],["mxfp8","w8a8 MXFP8→FP8 档"],["bf16","bf16→FP16 档"]]},
+  {k:"quant_shared",l:"shared 专家权重",def:"mxfp8",sel:[["mxfp4","w4a4 MXFP4→FP4 档"],["mxfp8","w8a8 MXFP8→FP8 档"],["bf16","bf16→FP16 档"]]},
+  {k:"quant_other",l:"其他权重(attn/dense/线性)",def:"bf16",sel:[["mxfp8","w8a8 MXFP8"],["bf16","bf16"]]},
+  {k:"act_attn_bits",l:"attention 激活位宽(bit)",def:16,hint:"Ulysses 交换按此字节"}]},
+ {g:"硬件(A5 950PR)",items:[
+  {k:"hbm_gb",l:"HBM 容量(GB)",def:128},
+  {k:"tflops_fp16",l:"算力 FP16(TFLOPS)",def:432},{k:"tflops_fp8",l:"算力 FP8",def:864},{k:"tflops_fp4",l:"算力 FP4",def:1728},
+  {k:"compute_util",l:"算力利用率",def:0.70},
+  {k:"bw_mode",l:"卡间带宽口径-来源",def:"measured",sel:[["measured","实测有效值(直用,不乘利用率)"],["theoretical","理论值×利用率"]]},
+  {k:"bw_dir",l:"卡间带宽口径",def:"unidir",sel:[["unidir","单向(每方向带宽)"],["bidir","双向聚合"]],hint:"单向(默认):耗时=发送量÷每方向带宽(全双工);双向聚合:耗时=双向流量÷带宽(若实测口径为收发合计)"},
+  {k:"bw_a2a_meas",l:"all2all 带宽(GB/s 实测)",def:221},{k:"bw_ag_meas",l:"allgather 带宽(GB/s 实测)",def:200},
+  {k:"bw_a2a_theo",l:"all2all 理论值",def:260},{k:"bw_ag_theo",l:"allgather 理论值",def:240},{k:"bw_util",l:"带宽利用率(理论口径)",def:0.8},
+  {k:"h2d_lanes",l:"H2D 通道数",def:8},{k:"h2d_gbps",l:"H2D 单通道(Gbps)",def:32},{k:"h2d_util",l:"H2D 利用率",def:0.8},
+  {k:"cards_per_domain",l:"每域卡数(0=单域)",def:4,hint:"行 all2all 须落 fullmesh 域内(G≤此值)"},
+  {k:"bw_inter_mode",l:"跨域带宽来源",def:"auto",sel:[["auto","自动:按 W 查实测表"],["manual","手动输入"]],hint:"实测表(GB/s,all2all/allgather):8卡 219/181、16卡 170/200、32卡 21/149;未列出卡数取最近行(平局取更大卡数行)"},
+  {k:"bw_inter_a2a_gb",l:"跨域 all2all 带宽(GB/s,手动模式)",def:219,hint:"仅手动模式生效;0=同域内"},
+  {k:"bw_inter_ag_gb",l:"跨域 allgather 带宽(GB/s,手动模式)",def:181,hint:"仅手动模式生效;0=同域内"},
+  {k:"k_max",l:"kernel 组数上限 K_max",def:1024,hint:"NPU grouped-matmul 约束:h·E ≤ K_max"},
+  {k:"cards_per_machine",l:"每机卡数",def:16,hint:"8/16 卡=单机;32 卡=2 机(跨机 P2P 仅 20 GB/s)"},
+  {k:"bw_p2p_in_gb",l:"P2P 机内带宽(GB/s)",def:200,hint:"同机点对点;仅 rotate 模式使用"},
+  {k:"bw_p2p_x_gb",l:"P2P 跨机带宽(GB/s)",def:20,hint:"跨机点对点;仅 rotate 模式使用"}]},
+ {g:"运行/负载",items:[
+  {k:"seq_len",l:"序列长度 S(tokens)",def:400000,hint:"默认 0.4M"},
+  {k:"attn_stage_pct",l:"attention 占整层比例",def:0.30,hint:"0-1;手动实测框非 0 时被覆盖"},
+  {k:"attn_time_manual",l:"attention 实测耗时(ms/层)",def:0,hint:">0 时覆盖比例预估"},
+  {k:"moe_time_manual",l:"MHMoE 实测耗时(ms/层)",def:0,hint:">0 时覆盖 MoE 分析值"},
+  {k:"act_peak_manual",l:"激活峰值手动覆盖(GiB,0=自动)",def:0}]}
+];
+const cfg={};
+function buildPanel(){
+ const root=document.getElementById("cfg-panel");
+ root.innerHTML=SCHEMA.map(sec=>`<details class="cfg" open><summary>${sec.g}</summary><div class="grid2">${
+   sec.items.map(it=>{
+     if(it.sel)return `<div class="fld"><label>${it.l}</label><select id="in-${it.k}">${
+       it.sel.map(([v,t])=>`<option value="${v}"${v===it.def?" selected":""}>${t}</option>`).join("")}</select>${it.hint?`<span class="hint">${it.hint}</span>`:""}</div>`;
+     return `<div class="fld"><label>${it.l}</label><input id="in-${it.k}" type="number" step="any" value="${it.def}">${it.hint?`<span class="hint">${it.hint}</span>`:""}</div>`;
+   }).join("")}</div></details>`).join("")+"";
+}
+function readCfg(){
+ for(const sec of SCHEMA)for(const it of sec.items){
+   const el=document.getElementById("in-"+it.k);
+   if(!el)continue;
+   if(it.sel)cfg[it.k]=el.value;
+   else{const v=parseFloat(el.value);cfg[it.k]=isNaN(v)?0:v}
+ }
+}
+function tag(ok,txt){return `<span class="tag ${ok?"ok":"bad"}">${txt}</span>`}
+function renderValid(m){
+ const d=m.derived;
+ let html="";
+ if(d.notes.length)html+=`<div class="warnbox" style="display:block">${d.notes.map(n=>"⚠ "+n).join("<br>")}</div>`;
+ html+=`<table class="tb"><tr><th class="l">派生量</th><td>P=W/G=<b>${d.P}</b></td><td>h=H/G=<b>${d.h}</b> 头/组</td><td>h·E=<b>${d.h*d.E}</b>(≤K_max)</td><td>每卡常驻=<b>${(d.H*d.E/d.W).toFixed(0)}</b> experts</td><td>团队 bank=<b>${fmtB(m.weights.bankBytes)}</b></td></tr></table>`;
+ html+="<table class='tb'><tr><th>G</th><th>P</th><th>h</th><th>h·E</th><th>F0 整除</th><th>F1 组上限</th>"+(cfg.moe_mode==="rotate"?"<th>F2 组落机内</th>":"<th>F2 行落域内</th>")+"<th>F3 HBM</th><th>F4 带宽门</th><th>bank</th><th>权重流/层</th><th>链/流耗时</th><th>结论</th></tr>";
+ for(const cd of m.cands){
+   const isRec=m.rec&&cd.G===m.rec.G&&cd.P===m.rec.P;
+   html+=`<tr${isRec?" class='hl'":""}><td>${cd.G}</td><td>${cd.P}</td><td>${cd.h}</td><td>${cd.hE}</td>
+   <td>${tag(cd.f0,cd.f0?"✓":"✗")}</td><td>${tag(cd.f1,cd.f1?"✓":"✗")}</td><td>${tag(cd.f2,cd.f2?"✓":"✗")}</td>
+   <td>${tag(cd.f3,cd.f3?"✓":"✗")}</td><td>${tag(cd.f4,cd.f4?"✓":"✗")}</td>
+   <td>${fmtB(cd.bank)}</td><td>${fmtB(cd.gath)}</td><td>${fmtT(cd.tg)}</td>
+   <td class="l">${cd.P===1?"现有原生路径(P=1)":(cd.ok?(isRec?"推荐 ✓":"可行"):"淘汰")}</td></tr>`;
+ }
+ html+="</table>";
+ if(m.rec)html+=`<div class="note">推荐:G=${m.rec.G},P=${m.rec.P}${m.rec.P===1?"(退化为现有原生头并行,零新机制)":"(候选中可行且 gather/瞬态最小)"}</div>`;
+ document.getElementById("valid-notes").innerHTML=html;
+}
+const DOMCOL=["#7aa7e0","#8fbf9f","#e0b07a","#b59acb","#7ac2c9","#d98fa8"];
+function renderTopo(m){
+ const {G,P}=m.derived,cellW=170,cellH=150,head=56,left=88;
+ const isRot=cfg.moe_mode==="rotate"&&m.rot;
+ const w=left+G*cellW+20,hh=head+P*cellH+24;
+ let s=`<svg width="${w}" height="${hh}" xmlns="http://www.w3.org/2000/svg" style="font-size:12px">`;
+ s+=`<rect width="${w}" height="${hh}" fill="#fff"/>`;
+ for(let g=0;g<G;g++)s+=`<text x="${left+g*cellW+cellW/2}" y="20" text-anchor="middle" font-weight="600" fill="#0b62d6">${isRot?"头组 ":"团队 "}${g}(heads[${g*m.derived.h}, ${(g+1)*m.derived.h}))</text>`;
+ s+=`<text x="${left+G*cellW/2}" y="38" text-anchor="middle" fill="#8a93a0">${isRot?"列 = 头组(AG 组,连续段;组内 AG 拼装完整 bank,跨组 P2P 取分片)":"列 = 团队:权重 allgather(取回缺失份,重组完整 bank)"}</text>`;
+ for(let p=0;p<P;p++){
+  s+=`<text x="${left-10}" y="${head+p*cellH+cellH/2}" text-anchor="end" font-weight="600" fill="#0d7a4f">${isRot?"组内位置 p="+p:"交换组 p="+p}</text>`;
+  s+=`<text x="${left-10}" y="${head+p*cellH+cellH/2+14}" text-anchor="end" fill="#8a93a0">${isRot?"(AG 贡献分片)":"(行 all2all)"}</text>`;
+  s+=`<line x1="${left}" y1="${head+p*cellH}" x2="${left+G*cellW}" y2="${head+p*cellH}" stroke="#c9d4e2"/>`;
+ }
+ for(const c of m.grid){
+  const x=left+c.g*cellW+6,y=head+c.p*cellH+6,cwid=cellW-12,chei=cellH-12;
+  const domCol=DOMCOL[c.domain%DOMCOL.length];
+  s+=`<g><rect x="${x}" y="${y}" width="${cwid}" height="${chei}" rx="8" fill="${domCol}22" stroke="${domCol}" stroke-width="1.5"/>
+  <rect x="${x}" y="${y}" width="${cwid}" height="22" rx="8" fill="${domCol}66"/>
+  <text x="${x+8}" y="${y+16}" font-weight="700" fill="#1c2330">rank ${c.rank}${cfg.cards_per_domain>0?` · 域${c.domain}`:""}${cfg.cards_per_machine>0&&cfg.cards_per_machine<m.derived.W?` · 机${c.machine}`:""}</text>
+  <text x="${x+8}" y="${y+40}" fill="#444">(g=${c.g}, p=${c.p})</text>
+  <text x="${x+8}" y="${y+58}" fill="#444">头组 ${c.g}: ${c.heads}</text>
+  <text x="${x+8}" y="${y+76}" fill="#444">专家 ${c.rows}</text>
+  <text x="${x+8}" y="${y+94}" fill="#444">${isRot?"token: 本卡 S/W(全程本地)":"token: 行"+c.p+" 各卡段(合计 S/P)"}</text>
+  <text x="${x+8}" y="${y+112}" fill="#444">常驻/层 ${c.resMiB.toFixed(1)} MiB</text></g>`;
+ }
+ s+=`</svg>`;
+ document.getElementById("topo").innerHTML=s;
+ const spans=[];
+ if(cfg.cards_per_domain>0)spans.push(`每域 ${cfg.cards_per_domain} 卡,同色 = 同域${isRot?"(AG 组=连续段,应落同色域内)":";行(all2all)应落同色域内,团队(gather)允许跨色"}`);
+ if(cfg.cards_per_machine>0&&cfg.cards_per_machine<m.derived.W)spans.push(`每机 ${cfg.cards_per_machine} 卡,跨机 P2P 仅 ${cfg.bw_p2p_x_gb} GB/s`);
+ document.getElementById("topo-legend").innerHTML=spans.join(" · ")+(isRot?` · 列 = 头组(组内 AG + 跨组 P2P 取分片) · token 全程本地(无 MoE 交换)`:` · 行 = 交换组(序列×头 all2all) · 列 = 团队(权重 allgather)`);
+ if(isRot){
+  const rt=m.rot;
+  document.getElementById("flow").innerHTML=`<table class="tb"><tr><th class="l">t0</th><td class="l">attention(SP)开始;本组阶段 AG(拼本组头组,发送 ${fmtB(rt.shard)},${fmtT((P-1)*rt.shard/(rt.agBW*1e9))})藏于 attention 窗口</td></tr>
+  <tr><th class="l">t1</th><td class="l">mHC + split_linear(本地,全 ${m.derived.H} 头)→ [S/W, H, d_head](token 不交换)</td></tr>
+  <tr><th class="l">t2</th><td class="l">阶段流水:计算头组 s 的同时,P2P 取头组 s+1 分片(${fmtB(rt.shard)},机内@${rt.bwP2PIn.toFixed(0)}/跨机@${rt.bwP2PX.toFixed(0)} GB/s)+ 组内 AG 拼装</td></tr>
+  <tr><th class="l">t3</th><td class="l">一圈 ${rt.stages} 阶段(${rt.granularity==="group"?"按头组":"按单头"})完成:本地 S/W token 已算完全部 ${m.derived.H} 头专家</td></tr>
+  <tr><th class="l">t4</th><td class="l">merge_linear + shared experts + mHC(本地,无 undispatch)→ 结束本层</td></tr>
+  <tr><th class="l">链</th><td class="l">通信链 = ${rt.ownStages}×AG + ${rt.stages-rt.ownStages}×(P2P+AG) = ${fmtT(rt.tChain)};暴露 = ${fmtT(rt.exposure)}</td></tr></table>`;
+ }else{
+  document.getElementById("flow").innerHTML=`<table class="tb"><tr><th class="l">t0</th><td class="l">attention(SP)开始,通信流同时发起本层团队权重 allgather(${fmtT(m.comm.tGather)})</td></tr>
+  <tr><th class="l">t1</th><td class="l">mHC + split_linear(本地,全 ${m.derived.H} 头)→ [S/W, H, d_head]</td></tr>
+  <tr><th class="l">t2</th><td class="l">行内 dispatch all2all(发送 ${fmtB(m.comm.dispatchSendB)}):→ [S/P, h, d_head]</td></tr>
+  <tr><th class="l">t3</th><td class="l">等 gather 完成事件 → 完整 bank 就绪(${fmtB(m.weights.bankBytes)})</td></tr>
+  <tr><th class="l">t4</th><td class="l">本地专家计算(${fmtT(m.compute.moeLayerCompute)})→ [S/P, h, d_head]</td></tr>
+  <tr><th class="l">t5</th><td class="l">行内 undispatch all2all → [S/W, H, d_head]</td></tr>
+  <tr><th class="l">t6</th><td class="l">merge_linear + shared experts + mHC(本地)→ 释放 slot</td></tr></table>`;
+ }
+}
+function renderHBM(m){
+ const w=m.weights,d=m.derived;
+ let html=`<table class="tb">
+ <tr><th class="l">权重项(每卡)</th><th>每 MoE 层</th><th>每 dense 层</th><th>每卡合计</th></tr>
+ <tr><td class="l">routed 专家常驻(${d.H}·${d.E}/${d.W}=${(d.H*d.E/d.W).toFixed(0)}E)</td><td>${fmtB(w.routedResidentPerLayer)}</td><td>—</td><td>${fmtB(w.routedResidentPerLayer*m.cfg_moe)}</td></tr>
+ <tr><td class="l">shared 专家(${cfg.quant_shared})</td><td>${fmtB(w.sharedBytes)}</td><td>—</td><td>${fmtB(w.sharedBytes*m.cfg_moe)}</td></tr>
+ <tr><td class="l">split+merge linear</td><td>${fmtB(w.splitMergeBytes)}</td><td>—</td><td>${fmtB(w.splitMergeBytes*m.cfg_moe)}</td></tr>
+ <tr><td class="l">attention(${cfg.quant_other})</td><td>${fmtB(w.attnBytesStd)}</td><td>${fmtB(w.attnBytesMm)}</td><td>${fmtB(w.attnBytesStd*m.cfg_moe+w.attnBytesMm*d.denseLayers)}</td></tr>
+ <tr><td class="l">dense MLP</td><td>—</td><td>${fmtB(w.denseMlpBytes)}</td><td>${fmtB(w.denseMlpBytes*d.denseLayers)}</td></tr>
+ <tr><td class="l">mHC + router</td><td>${fmtB(w.mhcBytesNm1+w.routerBytesPerLayer)}</td><td>${fmtB(w.mhcBytesNm3)}</td><td>${fmtB((w.mhcBytesNm1+w.routerBytesPerLayer)*m.cfg_moe+w.mhcBytesNm3*d.denseLayers)}</td></tr>
+ <tr class="hl"><td class="l">每层合计</td><td><b>${fmtB(w.perMoELayerHBM)}</b></td><td><b>${fmtB(w.perDenseLayerHBM)}</b></td><td>—</td></tr>
+ <tr><td class="l">静态合计(含额外 ${fmtB(w.extraBytes)} + ${cfg.moe_mode==="rotate"?`轮转 ring(双缓冲 2×阶段bank)`: `ring d=${cfg.ring_depth}`} ${fmtB(w.ringBytes)})</td><td colspan="2">—</td><td><b>${fmtB(w.staticTotal)} = ${(w.staticTotal/GIB).toFixed(2)} GiB</b></td></tr>
+ <tr><td class="l">激活峰值(跨层复用)</td><td colspan="2">—</td><td>${fmtB(w.actPeak)}${cfg.act_peak_manual>0?"(手动)":""}</td></tr>
+ <tr class="hl"><td class="l">峰值合计</td><td colspan="2">—</td><td><b>${fmtB(w.peakTotal)} = ${(w.peakTotal/GIB).toFixed(2)} GiB</b> → HBM 占用 ${(w.hbmUtil*100).toFixed(1)}%</td></tr>
+ <tr><td class="l">整网模型总量 / H2D 加载(本卡份,${(m.comm.h2dEff).toFixed(1)} GB/s)</td><td colspan="2">—</td><td>${fmtB(w.modelTotal)} / ${fmtT(w.loadTime)}</td></tr></table>`;
+ document.getElementById("hbm").innerHTML=html;
+ document.getElementById("hbm-f").textContent=m.F.hbm.join("\n");
+}
+function renderComp(m){
+ const cp=m.compute,d=m.derived;
+ let html=`<table class="tb"><tr><th class="l">项(每卡)</th><th>FLOPs/层</th><th>算力档(×利用率)</th><th>耗时/层</th></tr>
+ <tr><td class="l">routed MoE(${cp.effFP4.toFixed(0)} TFLOPS)</td><td>${fmtF(cp.routedFlops)}</td><td>${cfg.quant_routed}</td><td>${fmtT(cp.tRouted)}</td></tr>
+ <tr><td class="l">shared experts(${cp.effFP8.toFixed(0)} TFLOPS)</td><td>${fmtF(cp.sharedFlops)}</td><td>${cfg.quant_shared}</td><td>${fmtT(cp.tShared)}</td></tr>
+ <tr><td class="l">split+merge linear(${cp.effFP16.toFixed(0)} TFLOPS)</td><td>${fmtF(cp.smFlops)}</td><td>${cfg.quant_other}</td><td>${fmtT(cp.tSM)}</td></tr>
+ <tr><td class="l">mHC</td><td>${fmtF(cp.mhcFlops)}</td><td>fp32 计算/FP16 档</td><td>${fmtT(cp.tMhc)}</td></tr>
+ <tr class="hl"><td class="l"><b>MoE 层小计</b></td><td>—</td><td>—</td><td><b>${fmtT(cp.moeLayerCompute)}</b> ×${m.cfg_moe} 层</td></tr>
+ <tr><td class="l">dense MLP(${d.ffn})</td><td>${fmtF(cp.denseFlops)}</td><td>${cfg.quant_other}</td><td>${fmtT(cp.tDense)}</td></tr>
+ <tr class="hl"><td class="l"><b>MoE 精确合计</b>(36 MoE + ${d.denseLayers} dense)</td><td>—</td><td>—</td><td><b>${fmtT(cp.moePrecise)}</b></td></tr>
+ <tr><td class="l">attention 阶段(${cfg.attn_time_manual>0?"实测":"预估 "+(cfg.attn_stage_pct*100)+"%"})</td><td>—</td><td>—</td><td><b>${fmtT(cp.attnTotal)}</b>(每层 ${fmtT(cp.attnPerLayer)})</td></tr></table>`;
+ document.getElementById("comp").innerHTML=html;
+ document.getElementById("comp-f").textContent=m.F.comp.join("\n");
+}
+const ROTFLOWCOL={attn:"#e2a33c",comp:"#3b6fd4",ag:"#3fae7a",p2p:"#9b6bd4",p2px:"#c94f4f"};
+function rotFlowSVG(m){
+ const rt=m.rot,cm=m.comm;
+ const stages=rt.stages,tC=rt.tCompStage,win=cm.windowPerLayer;
+ const showU=cfg.flow_show_ulysses==="on";
+ const showH=cfg.flow_show_h2d==="on";
+ const tUlyQ=cm.tUlysses*0.75,tUlyO=cm.tUlysses*0.25;
+ const tH2D=(cfg.flow_h2d_scope==="all"?m.weights.perMoELayerHBM:m.weights.routedResidentPerLayer)/(cm.h2dEff*1e9);
+ const total=Math.max(rt.tChain,win+rt.rotComp)*1.08;
+ const Wpx=980,Hpx=showH?310:236,left=76,right=14;
+ const px=(Wpx-left-right)/Math.max(total,1e-9);
+ const X=t=>left+t*px;
+ const yC=66,yM=showU?162:152,yH=showH?(showU?248:238):0,bh=34;
+ const axisY=showH?yH+bh+12:yM+bh+12;
+ const step=(x=>{const p=Math.pow(10,Math.floor(Math.log10(Math.max(x,1e-9))));const n=x/p;return (n<=1?1:n<=2?2:n<=5?5:10)*p})(total/6);
+ let s=`<svg viewBox="0 0 ${Wpx} ${Hpx}" style="width:100%;max-width:${Wpx}px;font-size:11px;background:#fff;border:1px solid var(--line);border-radius:8px">`;
+ s+=`<text x="${left}" y="22" fill="#5b6572">轮转流水排布(单卡·每 MoE 层·ms;串行链口径:每阶段 P2P→AG 串行,整链自层首 t0 发起)</text>`;
+ for(let t=0;t<=total+1e-12;t+=step){
+   s+=`<line x1="${X(t)}" y1="${axisY}" x2="${X(t)}" y2="${axisY+6}" stroke="#c9d4e2"/><text x="${X(t)}" y="${axisY+18}" text-anchor="middle" fill="#8a93a0">${(t*1e3).toFixed(1)}</text>`;
+ }
+ s+=`<text x="${left-8}" y="${yC+bh/2+4}" text-anchor="end" font-weight="700" fill="#1c2330">计算流</text>`;
+ s+=`<text x="${left-8}" y="${yM+bh/2+4}" text-anchor="end" font-weight="700" fill="#1c2330">通信流</text>`;
+ if(showH)s+=`<text x="${left-8}" y="${yH+bh/2+4}" text-anchor="end" font-weight="700" fill="#8a7355">H2D流</text>`;
+ if(showU){
+   s+=`<rect x="${X(0)}" y="${yM-bh/2}" width="${Math.max(tUlyQ*px,1)}" height="${bh/2}" fill="${TEAMFLOWCOL.uly}" rx="2" opacity="0.7"><title>Ulysses QKV all2a(去程)${fmtT(tUlyQ)}</title></rect>`;
+   if(tUlyQ*px>30)s+=`<text x="${X(tUlyQ/2)}" y="${yM-bh/4+3}" text-anchor="middle" fill="#fff" font-size="9">QKV a2a ${(tUlyQ*1e3).toFixed(1)}ms</text>`;
+   s+=`<rect x="${X(win-tUlyO)}" y="${yM-bh/2}" width="${Math.max(tUlyO*px,1)}" height="${bh/2}" fill="${TEAMFLOWCOL.uly}" rx="2" opacity="0.7"><title>Ulysses 输出 all2a(回程)${fmtT(tUlyO)}</title></rect>`;
+   if(tUlyO*px>30)s+=`<text x="${X(win-tUlyO/2)}" y="${yM-bh/4+3}" text-anchor="middle" fill="#fff" font-size="9">out a2a ${(tUlyO*1e3).toFixed(1)}ms</text>`;
+ }
+ if(win>0){
+   s+=`<rect x="${X(0)}" y="${yC}" width="${Math.max(win*px,2)}" height="${bh}" fill="${ROTFLOWCOL.attn}" rx="4" opacity="0.9"><title>attention(掩盖窗口)${fmtT(win)}</title></rect>`;
+   if(win*px>40)s+=`<text x="${X(win/2)}" y="${yC+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">attention</text><text x="${X(win/2)}" y="${yC+bh/2+12}" text-anchor="middle" fill="#fff">${(win*1e3).toFixed(2)}ms</text>`;
+ }
+ let cx=win;
+ for(let j=0;j<stages;j++){
+   s+=`<rect x="${X(cx)}" y="${yC}" width="${Math.max(tC*px,1)}" height="${bh}" fill="${ROTFLOWCOL.comp}" rx="3"><title>计${j}(头组${j}) ${fmtT(tC)}</title></rect>`;
+   if(tC*px>30&&stages<=8)s+=`<text x="${X(cx+tC/2)}" y="${yC+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">计${j}</text><text x="${X(cx+tC/2)}" y="${yC+bh/2+12}" text-anchor="middle" fill="#fff">${(tC*1e3).toFixed(2)}ms</text>`;
+   cx+=tC;
+ }
+ const b=win+rt.rotComp;
+ s+=`<line x1="${X(b)}" y1="${yC-12}" x2="${X(b)}" y2="${axisY-6}" stroke="#c94f4f" stroke-dasharray="6 4" stroke-width="1.6"/>`;
+ s+=`<text x="${X(b)}" y="${yC-16}" text-anchor="middle" fill="#c94f4f" font-weight="700">掩盖边界 = 窗口+计算 ${fmtT(b)}</text>`;
+ for(const g of rt.segs){
+   if(g.tP2P>0){
+     const col=g.cross?ROTFLOWCOL.p2px:ROTFLOWCOL.p2p;
+     s+=`<rect x="${X(g.start)}" y="${yM}" width="${Math.max(g.tP2P*px,1)}" height="${bh}" fill="${col}" rx="3"><title>P2P${g.j} 取分片 ${fmtT(g.tP2P)}${g.cross?"(跨机 "+rt.bwP2PX.toFixed(0)+" GB/s)":"(机内 "+rt.bwP2PIn.toFixed(0)+" GB/s)"}</title></rect>`;
+     if(g.tP2P*px>28)s+=`<text x="${X(g.start+g.tP2P/2)}" y="${yM+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">P2P${g.j}${g.cross?"跨":""}</text><text x="${X(g.start+g.tP2P/2)}" y="${yM+bh/2+12}" text-anchor="middle" fill="#fff">${(g.tP2P*1e3).toFixed(2)}ms</text>`;
+   }
+   s+=`<rect x="${X(g.start+g.tP2P)}" y="${yM}" width="${Math.max(g.tAG*px,1)}" height="${bh}" fill="${ROTFLOWCOL.ag}" rx="3"><title>AG${g.j} 拼 bank${g.j} ${fmtT(g.tAG)}(组内 ${rt.agBW.toFixed(0)} GB/s)${g.isOwn?"(自有,无 P2P)":""}</title></rect>`;
+   if(g.tAG*px>28)s+=`<text x="${X(g.start+g.tP2P+g.tAG/2)}" y="${yM+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">AG${g.j}</text><text x="${X(g.start+g.tP2P+g.tAG/2)}" y="${yM+bh/2+12}" text-anchor="middle" fill="#fff">${(g.tAG*1e3).toFixed(2)}ms</text>`;
+ }
+ if(rt.tChain>b){
+   s+=`<rect x="${X(b)}" y="${yM-7}" width="${Math.max((rt.tChain-b)*px,2)}" height="${bh+14}" fill="#c94f4f" opacity="0.18" rx="4"/>`;
+   s+=`<text x="${Math.min(X((b+rt.tChain)/2),Wpx-90)}" y="${yM-11}" text-anchor="middle" fill="#c94f4f" font-weight="700">暴露 ${fmtT(rt.tChain-b)}</text>`;
+ } else {
+   const tx=Math.min(X(rt.tChain)+6,Wpx-170);
+   s+=`<text x="${tx}" y="${yM+bh/2+4}" fill="#0d7a4f" font-weight="700">✓ 链 ${fmtT(rt.tChain)} ≤ 边界 → 完全掩盖</text>`;
+ }
+ if(showH){
+   s+=`<rect x="${X(win*0.3)}" y="${yH}" width="${Math.max(tH2D*px,1)}" height="${bh}" fill="${TEAMFLOWCOL.h2d}" rx="3" opacity="0.8"><title>H2D 权重加载(整层,PCIe)${fmtT(tH2D)}</title></rect>`;
+   if(tH2D*px>30)s+=`<text x="${X(win*0.3+tH2D/2)}" y="${yH+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">H2D</text><text x="${X(win*0.3+tH2D/2)}" y="${yH+bh/2+12}" text-anchor="middle" fill="#fff">${(tH2D*1e3).toFixed(1)}ms</text>`;
+   s+=`<text x="${X(win*0.3+tH2D)+8}" y="${yH+bh/2+4}" fill="#8a7355" font-size="10">PCIe ${(cm.h2dEff).toFixed(1)} GB/s,不与 NVLink 争抢 ✓</text>`;
+ }
+ s+=`</svg>`;
+ const lgd=`<div class="lgd" style="margin-top:4px">
+  <span><i style="background:${ROTFLOWCOL.attn}"></i>attention(窗口)</span><span><i style="background:${ROTFLOWCOL.comp}"></i>路由计算 计0..${stages-1}</span>
+  <span><i style="background:${ROTFLOWCOL.ag}"></i>组内 AG(拼 bank)</span><span><i style="background:${ROTFLOWCOL.p2p}"></i>P2P 机内</span><span><i style="background:${ROTFLOWCOL.p2px}"></i>P2P 跨机</span><span><i style="background:#c94f4f;opacity:.3"></i>暴露(链超出边界部分)</span>${showU?`<span><i style="background:${TEAMFLOWCOL.uly}"></i>Ulysses a2a</span>`:""}${showH?`<span><i style="background:${TEAMFLOWCOL.h2d}"></i>H2D(PCIe)</span>`:""}</div>`;
+ return `<div class="svgwrap" style="margin-top:10px">${s}</div>${lgd}`;
+}
+function rotFlowHTML(m){
+ const rt=m.rot,cm=m.comm;
+ const Y=cm.windowPerLayer+rt.rotComp;
+ const tAGs=rt.tAG/rt.stages,tCs=rt.rotComp/rt.stages;
+ const c1=tAGs<=tCs,c2=rt.p2pCross===0,c3=rt.tChain<=Y;
+ const agLower=Math.max(0,rt.tAG-Y);
+ let html=`<table class="tb"><tr><th class="l">流水掩盖结论(权重轮转 · 单卡每 MoE 层)</th><th class="l">判定</th></tr>
+ <tr${rt.exposure<=0?"":" class='hl'"}><td class="l">掩盖判据:通信链(串行口径)${fmtT(rt.tChain)} ≤ 掩盖边界(attention 窗口 ${fmtT(cm.windowPerLayer)} + 路由计算 ${fmtT(rt.rotComp)})= ${fmtT(Y)}</td><td class="l">${rt.exposure<=0?tag(true,"✓ 完全掩盖,MoE 段 = 纯计算 "+fmtT(rt.rotComp)):tag(false,"✗ 掩不住,暴露 "+fmtT(rt.exposure)+"/层,MoE 段 = "+fmtT(rt.rotComp+rt.exposure))}</td></tr>
+ <tr><td class="l">条件① AG 跟得上计算:t_AG ${fmtT(tAGs)} ≤ t_计算 ${fmtT(tCs)}(逐阶段零等待所需;slot ≥ 1+t_AG/t_计算)</td><td class="l">${c1?tag(true,"✓"):tag(false,"✗ AG 链拖后腿")}</td></tr>
+ <tr><td class="l">条件② P2P 全机内:机内 ${rt.p2pSame} / 跨机 ${rt.p2pCross} 条(跨机仅 ${rt.bwP2PX.toFixed(0)} GB/s)</td><td class="l">${c2?tag(true,"✓ 全机内"):tag(false,"✗ 跨机腿拖尾")}</td></tr>
+ <tr><td class="l">条件③ 整链可容纳:链 ${fmtT(rt.tChain)} ≤ 边界 ${fmtT(Y)}</td><td class="l">${c3?tag(true,"✓"):tag(false,"✗")}</td></tr>
+ <tr><td class="l">更紧下界(AG 链口径:P2P 并行提前 + slot 充足):AG 串行链 = ${rt.stages}×${fmtT(tAGs)} = ${fmtT(rt.tAG)} → 下界暴露 ${fmtT(agLower)}</td><td class="l">${agLower<=0?tag(true,"可归零"):tag(false,"≥ "+fmtT(agLower))}</td></tr>
+ <tr><td class="l">不满足时的补救:①加 slot 提前拼 AG(每 +1 slot = +${fmtB(rt.stageBank)},稳态零等待需 slot ≥ 1+⌈t_AG/t_计算⌉);②跨机腿 → 组交错放置或改团队网格;③链超界 → 跨层 lag-1 预取(整链挪上一层,代价 ~${rt.stages}+ slot);④掩不住的根因是 Ulysses 时,先优化 attention 交换</td><td class="l">—</td></tr></table>`;
+ html+=`<table class="tb"><tr><th class="l">逐阶段时延(ms)</th><th>计算</th><th>P2P</th><th>AG</th><th>阶段通信</th><th>累计链位置</th></tr>`;
+ for(const g of rt.segs){
+  const st=g.isOwn?"0(自有)":""+g.j;
+  html+=`<tr${g.isOwn?" class='hl'":""}><td class="l">阶段${st}</td><td>${(tCs*1e3).toFixed(3)}</td><td>${g.tP2P>0?(g.tP2P*1e3).toFixed(3):"—"}</td><td>${(g.tAG*1e3).toFixed(3)}</td><td>${((g.tP2P+g.tAG)*1e3).toFixed(3)}</td><td>${fmtT(g.end)}</td></tr>`;
+ }
+ html+=`<tr class="hl"><td class="l"><b>合计</b></td><td><b>${(rt.rotComp*1e3).toFixed(2)}</b></td><td><b>${(rt.tP2P*1e3).toFixed(2)}</b></td><td><b>${(rt.tAG*1e3).toFixed(2)}</b></td><td><b>${(rt.tChain*1e3).toFixed(2)}</b></td><td><b>${fmtT(rt.tChain)}</b></td></tr></table>`;
+ return html;
+}
+const TEAMFLOWCOL={attn:"#e2a33c",comp:"#3b6fd4",gath:"#3fae7a",disp:"#9b6bd4",uly:"#0ea5e9",h2d:"#8a7355"};
+function teamFlowSVG(m){
+ const cm=m.comm,cp=m.compute,w=m.weights;
+ const win=cm.windowPerLayer;
+ const tPre=cp.tMhc+cp.tSM*0.5;
+ const tExp=cp.tRouted;
+ const tPost=cp.tSM*0.5+cp.tShared+cp.tMhc;
+ const tD=cm.tDispatch/2;
+ const tG=cm.tGather;
+ const showU=cfg.flow_show_ulysses==="on";
+ const showH=cfg.flow_show_h2d==="on";
+ const tUlyQ=cm.tUlysses*0.75,tUlyO=cm.tUlysses*0.25;
+ const tH2D=(cfg.flow_h2d_scope==="all"?w.perMoELayerHBM:w.routedResidentPerLayer)/(cm.h2dEff*1e9);
+ const computeEnd=win+tPre+tD+tExp+tD+tPost;
+ const total=Math.max(computeEnd,tG,showU?tUlyQ+tUlyO:0)*1.08;
+ const Wpx=980,Hpx=showH?310:236,left=76,right=14;
+ const px=(Wpx-left-right)/Math.max(total,1e-9);
+ const X=t=>left+t*px;
+ const yC=66,yM=152,yH=showH?238:0,bh=34;
+ const step=(x=>{const p=Math.pow(10,Math.floor(Math.log10(Math.max(x,1e-9))));const n=x/p;return (n<=1?1:n<=2?2:n<=5?5:10)*p})(total/6);
+ let s=`<svg viewBox="0 0 ${Wpx} ${Hpx}" style="width:100%;max-width:${Wpx}px;font-size:11px;background:#fff;border:1px solid var(--line);border-radius:8px">`;
+ s+=`<text x="${left}" y="22" fill="#5b6572">团队网格流水排布(单卡·每 MoE 层·ms;gather 静态藏于窗口,dispatch/undispatch 动态暴露)</text>`;
+ const axisY=showH?yH+bh+12:yM+bh+12;
+ for(let t=0;t<=total+1e-12;t+=step){
+   s+=`<line x1="${X(t)}" y1="${axisY}" x2="${X(t)}" y2="${axisY+6}" stroke="#c9d4e2"/><text x="${X(t)}" y="${axisY+18}" text-anchor="middle" fill="#8a93a0">${(t*1e3).toFixed(1)}</text>`;
+ }
+ s+=`<text x="${left-8}" y="${yC+bh/2+4}" text-anchor="end" font-weight="700" fill="#1c2330">计算流</text>`;
+ s+=`<text x="${left-8}" y="${yM+bh/2+4}" text-anchor="end" font-weight="700" fill="#1c2330">通信流</text>`;
+ if(showH)s+=`<text x="${left-8}" y="${yH+bh/2+4}" text-anchor="end" font-weight="700" fill="#8a7355">H2D流</text>`;
+ if(win>0){
+   s+=`<rect x="${X(0)}" y="${yC}" width="${Math.max(win*px,2)}" height="${bh}" fill="${TEAMFLOWCOL.attn}" rx="4" opacity="0.9"><title>attention ${fmtT(win)}</title></rect>`;
+   if(win*px>40)s+=`<text x="${X(win/2)}" y="${yC+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">attention</text><text x="${X(win/2)}" y="${yC+bh/2+12}" text-anchor="middle" fill="#fff">${(win*1e3).toFixed(2)}ms</text>`;
+ }
+ let cx=win;
+ const segs=[
+   {label:"输入",t:tPre,col:TEAMFLOWCOL.comp},
+   {label:"专家",t:tExp,col:TEAMFLOWCOL.comp},
+   {label:"输出",t:tPost,col:TEAMFLOWCOL.comp}
+ ];
+ s+=`<rect x="${X(cx)}" y="${yC}" width="${Math.max(tD*px,1)}" height="${bh}" fill="#c94f4f" opacity="0.3" rx="3"><title>等待 dispatch ${(tD*1e3).toFixed(2)}ms</title></rect>`;
+ if(tD*px>20)s+=`<text x="${X(cx+tD/2)}" y="${yC+bh/2+4}" text-anchor="middle" fill="#c94f4f" font-size="9">等</text>`;
+ cx+=tD;
+ for(const g of segs){
+   s+=`<rect x="${X(cx)}" y="${yC}" width="${Math.max(g.t*px,1)}" height="${bh}" fill="${g.col}" rx="3"><title>${g.label} ${fmtT(g.t)}</title></rect>`;
+   if(g.t*px>30)s+=`<text x="${X(cx+g.t/2)}" y="${yC+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">${g.label}</text><text x="${X(cx+g.t/2)}" y="${yC+bh/2+12}" text-anchor="middle" fill="#fff">${(g.t*1e3).toFixed(2)}ms</text>`;
+   cx+=g.t;
+   if(g.label==="专家"){
+     s+=`<rect x="${X(cx)}" y="${yC}" width="${Math.max(tD*px,1)}" height="${bh}" fill="#c94f4f" opacity="0.3" rx="3"><title>等待 undispatch ${(tD*1e3).toFixed(2)}ms</title></rect>`;
+     if(tD*px>20)s+=`<text x="${X(cx+tD/2)}" y="${yC+bh/2+4}" text-anchor="middle" fill="#c94f4f" font-size="9">等</text>`;
+     cx+=tD;
+   }
+ }
+ if(showU){
+   s+=`<rect x="${X(0)}" y="${yM-bh/2}" width="${Math.max(tUlyQ*px,1)}" height="${bh/2}" fill="${TEAMFLOWCOL.uly}" rx="2" opacity="0.7"><title>Ulysses QKV all2all(去程)${fmtT(tUlyQ)}</title></rect>`;
+   if(tUlyQ*px>30)s+=`<text x="${X(tUlyQ/2)}" y="${yM-bh/4+3}" text-anchor="middle" fill="#fff" font-size="9">QKV a2a ${(tUlyQ*1e3).toFixed(1)}ms</text>`;
+   s+=`<rect x="${X(win-tUlyO)}" y="${yM-bh/2}" width="${Math.max(tUlyO*px,1)}" height="${bh/2}" fill="${TEAMFLOWCOL.uly}" rx="2" opacity="0.7"><title>Ulysses 输出 all2all(回程)${fmtT(tUlyO)}</title></rect>`;
+   if(tUlyO*px>30)s+=`<text x="${X(win-tUlyO/2)}" y="${yM-bh/4+3}" text-anchor="middle" fill="#fff" font-size="9">out a2a ${(tUlyO*1e3).toFixed(1)}ms</text>`;
+ }
+ s+=`<rect x="${X(0)}" y="${yM}" width="${Math.max(tG*px,1)}" height="${bh}" fill="${TEAMFLOWCOL.gath}" rx="3"><title>团队 gather(静态,藏于窗口)${fmtT(tG)}</title></rect>`;
+ if(tG*px>30)s+=`<text x="${X(tG/2)}" y="${yM+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">gather</text><text x="${X(tG/2)}" y="${yM+bh/2+12}" text-anchor="middle" fill="#fff">${(tG*1e3).toFixed(2)}ms</text>`;
+ s+=`<text x="${Math.min(X(tG)+6,Wpx-100)}" y="${yM+bh/2+4}" fill="${tG<=win?"#0d7a4f":"#c94f4f"}" font-weight="700" font-size="10">${tG<=win?"✓ 藏于窗口":"✗ 超出窗口"}</text>`;
+ const dStart=win+tPre;
+ s+=`<rect x="${X(dStart)}" y="${yM}" width="${Math.max(tD*px,1)}" height="${bh}" fill="${TEAMFLOWCOL.disp}" rx="3"><title>dispatch all2all(动态)${fmtT(tD)}</title></rect>`;
+ if(tD*px>30)s+=`<text x="${X(dStart+tD/2)}" y="${yM+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">dispatch</text><text x="${X(dStart+tD/2)}" y="${yM+bh/2+12}" text-anchor="middle" fill="#fff">${(tD*1e3).toFixed(2)}ms</text>`;
+ const uStart=win+tPre+tD+tExp;
+ s+=`<rect x="${X(uStart)}" y="${yM}" width="${Math.max(tD*px,1)}" height="${bh}" fill="${TEAMFLOWCOL.disp}" rx="3"><title>undispatch all2all(动态)${fmtT(tD)}</title></rect>`;
+ if(tD*px>30)s+=`<text x="${X(uStart+tD/2)}" y="${yM+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">undispatch</text><text x="${X(uStart+tD/2)}" y="${yM+bh/2+12}" text-anchor="middle" fill="#fff">${(tD*1e3).toFixed(2)}ms</text>`;
+ s+=`<text x="${X(uStart+tD)+6}" y="${yM+bh/2+4}" fill="#c94f4f" font-weight="700" font-size="10">dispatch+undispatch 动态暴露</text>`;
+ if(showH){
+   s+=`<rect x="${X(win*0.3)}" y="${yH}" width="${Math.max(tH2D*px,1)}" height="${bh}" fill="${TEAMFLOWCOL.h2d}" rx="3" opacity="0.8"><title>H2D 权重加载(整层,PCIe)${fmtT(tH2D)}</title></rect>`;
+   if(tH2D*px>30)s+=`<text x="${X(win*0.3+tH2D/2)}" y="${yH+bh/2-2}" text-anchor="middle" fill="#fff" font-weight="600">H2D</text><text x="${X(win*0.3+tH2D/2)}" y="${yH+bh/2+12}" text-anchor="middle" fill="#fff">${(tH2D*1e3).toFixed(1)}ms</text>`;
+   s+=`<text x="${X(win*0.3+tH2D)+8}" y="${yH+bh/2+4}" fill="#8a7355" font-size="10">PCIe ${(cm.h2dEff).toFixed(1)} GB/s,不与 NVLink 争抢 ✓;藏于上一层计算(${tH2D<=computeEnd?"✓":"✗"})</text>`;
+ }
+ s+=`</svg>`;
+ const lgd=`<div class="lgd" style="margin-top:4px">
+  <span><i style="background:${TEAMFLOWCOL.attn}"></i>attention(窗口)</span><span><i style="background:${TEAMFLOWCOL.comp}"></i>MoE 计算(输入/专家/输出)</span>
+  <span><i style="background:${TEAMFLOWCOL.gath}"></i>gather(静态,藏于窗口)</span><span><i style="background:${TEAMFLOWCOL.disp}"></i>dispatch/undispatch(动态,暴露)</span>
+  <span><i style="background:#c94f4f;opacity:.3"></i>计算等待(通信)</span>${showU?`<span><i style="background:${TEAMFLOWCOL.uly}"></i>Ulysses QKV/输出 a2a</span>`:""}${showH?`<span><i style="background:${TEAMFLOWCOL.h2d}"></i>H2D(PCIe,不争抢)</span>`:""}</div>`;
+ return `<div class="svgwrap" style="margin-top:10px">${s}</div>${lgd}`;
+}
+function teamFlowHTML(m){
+ const cm=m.comm,cp=m.compute,w=m.weights;
+ const tPre=cp.tMhc+cp.tSM*0.5,tExp=cp.tRouted,tPost=cp.tSM*0.5+cp.tShared+cp.tMhc;
+ const tD=cm.tDispatch/2,tG=cm.tGather;
+ const h2dT=(cfg.flow_h2d_scope==="all"?w.perMoELayerHBM:w.routedResidentPerLayer)/(cm.h2dEff*1e9);
+ const layerPeriod=cm.windowPerLayer+cp.moeLayerCompute;
+ let html=`<table class="tb"><tr><th class="l">流水掩盖结论(团队网格 · 单卡每 MoE 层)</th><th class="l">判定</th></tr>
+ <tr><td class="l">gather(静态):${fmtT(tG)} ≤ attention 窗口 ${fmtT(cm.windowPerLayer)} → ${tG<=cm.windowPerLayer?"藏于窗口 ✓":"超出窗口 ✗"}</td><td class="l">${tG<=cm.windowPerLayer?tag(true,"✓ 静态可预取"):tag(false,"✗")}</td></tr>
+ <tr class="hl"><td class="l">dispatch+undispatch(动态):${fmtT(cm.tDispatch)} 不可预取 → 计入关键路径</td><td class="l">${tag(false,"✗ 动态暴露(不可消除,除非分块流水)")}</td></tr>
+ <tr><td class="l">MoE 段 = 计算 ${fmtT(cp.moeLayerCompute)} + dispatch 暴露 ${fmtT(cm.tDispatch)}</td><td class="l">—</td></tr>
+ <tr><td class="l">H2D offload(${cfg.flow_h2d_scope==="routed"?"仅路由专家 "+fmtB(w.routedResidentPerLayer):"含非路由 "+fmtB(w.perMoELayerHBM)}):${fmtT(h2dT)} ≤ 层周期 ${fmtT(layerPeriod)} → ${h2dT<=layerPeriod?"✓ 藏于上一层计算":"✗ 超出"}</td><td class="l">${h2dT<=layerPeriod?tag(true,"✓ DLO 双缓冲可掩盖"):tag(false,"✗")}</td></tr>
+ <tr><td class="l">PCIe(${(cm.h2dEff).toFixed(1)} GB/s)与 NVLink 并行,不争抢 ✓;gather 建议避开 Ulysses(详见通信组表)</td><td class="l">—</td></tr>
+ <tr><td class="l">补救:dispatch 暴露 ${fmtT(cm.tDispatch)} → 分块流水(MegaMoE/DeepEP 式,可降至首块时延 ≈ ${fmtT(cm.tDispatch/8)})</td><td class="l">—</td></tr></table>`;
+ html+=`<table class="tb"><tr><th class="l">逐段时延(ms)</th><th>计算</th><th>通信</th><th>备注</th></tr>
+ <tr><td class="l">attention</td><td>—</td><td>—</td><td class="l">窗口 ${fmtT(cm.windowPerLayer)}</td></tr>
+ <tr><td class="l">输入准备(mHC+split)</td><td>${(tPre*1e3).toFixed(3)}</td><td>—</td><td class="l">本地</td></tr>
+ <tr><td class="l">dispatch all2all</td><td>—</td><td>${(tD*1e3).toFixed(3)}</td><td class="l">动态,计算等待</td></tr>
+ <tr><td class="l">专家 GEMM</td><td>${(tExp*1e3).toFixed(3)}</td><td>—</td><td class="l">gather 已就绪</td></tr>
+ <tr><td class="l">undispatch all2all</td><td>—</td><td>${(tD*1e3).toFixed(3)}</td><td class="l">动态,计算等待</td></tr>
+ <tr><td class="l">输出(merge+shared+mHC)</td><td>${(tPost*1e3).toFixed(3)}</td><td>—</td><td class="l">本地</td></tr>
+ <tr class="hl"><td class="l"><b>合计</b></td><td><b>${(cp.moeLayerCompute*1e3).toFixed(2)}</b></td><td><b>${(cm.tDispatch*1e3).toFixed(2)}</b></td><td class="l">MoE 段 = ${fmtT(cp.moeLayerCompute+cm.tDispatch)}</td></tr>
+ <tr><td class="l">gather(并行)</td><td>—</td><td>${(tG*1e3).toFixed(3)}</td><td class="l">静态,藏于窗口</td></tr>
+ <tr><td class="l">H2D(PCIe,并行)</td><td>—</td><td>${(h2dT*1e3).toFixed(1)}</td><td class="l">整层粒度,藏于上一层</td></tr></table>`;
+ return html;
+}
+function renderComm(m){
+ const cm=m.comm;
+ const isRot=cfg.moe_mode==="rotate"&&m.rot;
+ const ulyLabel=cm.ulyssesAG?`Ulysses(allgather 模式):输入 hidden allgather ${fmtB(cm.agRecvB)} @${cm.bwAGInter.toFixed(0)} GB/s = ${fmtT(cm.tUlyssesAG_in)} + 输出 all2all ${fmtB(cm.agOutSendB)} @${cm.bwA2AInter.toFixed(0)} GB/s = ${fmtT(cm.tUlyssesAG_out)}`
+    :`Ulysses QKV+输出(attention;对端:同域 ${cm.legsUly.same}×${cm.bwA2AIntra.toFixed(0)} GB/s + 跨域 ${cm.legsUly.cross}×${cm.bwA2AInter.toFixed(0)} GB/s)`;
+ const ulyWire=cm.ulyssesAG?cm.agRecvB+cm.agOutSendB:cm.ulyssesSendB;
+ const ulyAttr=cm.ulyssesAG?"allgather 输入替代 all2all(峰值激活 +"+fmtB(cm.agPeak)+")":"动态,保守计暴露";
+ let html;
+ if(isRot){
+  const rt=m.rot,d=m.derived;
+  html=`<table class="tb"><tr><th class="l">通信项(每卡,轮转模式)</th><th>发送量/层</th><th>耗时/层</th><th>属性</th></tr>
+  <tr class="${cm.ulyssesAG?"hl":""}><td class="l">${ulyLabel}</td><td>${fmtB(ulyWire)}</td><td>${fmtT(cm.tUlysses)}</td><td class="l">${ulyAttr}</td></tr>
+  <tr><td class="l">轮转 P2P 权重取回(机内 ${rt.p2pSame} 阶段@${rt.bwP2PIn.toFixed(0)} GB/s${rt.p2pCross>0?" + 跨机 "+rt.p2pCross+"@<b>"+rt.bwP2PX.toFixed(0)+"</b> 急速降速!":""})</td><td>${fmtB(rt.p2pRecv)}(收)</td><td>${fmtT(rt.tP2P)}</td><td class="l">与计算流水重叠</td></tr>
+  <tr><td class="l">轮转 组内 AG 拼装(${rt.stages} 阶段 × (P−1) 分片 @${rt.agBW.toFixed(0)} GB/s)</td><td>${fmtB(rt.agRecv)}(收)/ ${fmtB(rt.agSend)}(发)</td><td>${fmtT(rt.tAG)}</td><td class="l">与计算/attention 流水重叠</td></tr>
+  <tr class="hl"><td class="l">MoE token 交换(dispatch/undispatch)</td><td>0(token 全程本地)</td><td>0</td><td class="l">已消除</td></tr></table>
+  <div class="note">通信链(串行)= ${rt.ownStages}×AG(自有,藏于 attention)+ ${rt.stages-rt.ownStages}×(P2P+AG) = <b>${fmtT(rt.tChain)}</b>;流水暴露 = max(0, 链 − attention窗口 ${fmtT(cm.windowPerLayer)} − 路由计算 ${fmtT(rt.rotComp)}) = <b>${fmtT(rt.exposure)}</b>${rt.exposure<=0?"(完全掩盖 ✓)":""}。接收合计 = (W−1)/P×头组bank = ${fmtB((d.W-1)*m.weights.rotStageBank/d.P)}。通信量 = 单卡发送量口径;耗时 = 发送量 ÷ 带宽(${cm.bwDir==="unidir"?"单向,全双工":"双向聚入"})。跨域带宽来源:<b>${cm.interSrc}</b>;P2P 机内 ${rt.bwP2PIn.toFixed(0)}/跨机 ${rt.bwP2PX.toFixed(0)} GB/s。</div>`;
+  html+=`<table class="tb"><tr><th class="l">每卡/step 合计(发送量口径)</th><th>Ulysses</th><th>轮转 P2P+AG</th><th>发送总量</th><th>轮转链掩盖判定</th></tr>
+  <tr><td class="l">发送量 / 耗时</td><td>${fmtB(ulyWire*cfg.num_layers)} / ${fmtT(cm.ulyssesTotal)}</td><td>${fmtB((rt.p2pSend+rt.agSend)*m.cfg_moe)} / ${fmtT(rt.tChain*m.cfg_moe)}(链)</td><td>${fmtB(cm.commWireTotal)}</td><td class="l">${rt.exposure<=0?tag(true,"链 "+fmtT(rt.tChain)+" ≤ 窗口+计算 "+fmtT(cm.windowPerLayer+rt.rotComp)+" → 完全掩盖"):tag(false,"暴露 "+fmtT(rt.exposure)+"/层")}</td></tr></table>`;
+  html+=rotFlowSVG(m);
+  html+=rotFlowHTML(m);
+  html+=`<table class="tb"><tr><th class="l">轮转组结构(组=连续 ${m.derived.P} 卡段;每机 ${cfg.cards_per_machine>0?cfg.cards_per_machine:"∞"} 卡)</th><th>组数 G</th><th>每阶段 bank</th><th>分片</th><th>P2P 机内/跨机阶段</th><th>链/层</th></tr>
+  <tr><td class="l">头组(${rt.granularity==="group"?"一次拼 h 个头":"逐头"})</td><td>${d.G}</td><td>${fmtB(rt.stageBank)}</td><td>${fmtB(rt.shard)}</td><td>${rt.p2pSame} / ${rt.p2pCross}</td><td>${fmtT(rt.tChain)}</td></tr></table>`;
+  }else{
+   html=`<table class="tb"><tr><th class="l">通信项(每卡)</th><th>发送量/层</th><th>耗时/层</th><th>属性</th></tr>
+  <tr class="${cm.ulyssesAG?"hl":""}"><td class="l">${ulyLabel}</td><td>${fmtB(ulyWire)}</td><td>${fmtT(cm.tUlysses)}</td><td class="l">${ulyAttr}</td></tr>
+  <tr><td class="l">MoE 行 dispatch+undispatch(${cm.legsRow.cross===0?"行落 fullmesh 域内 @"+cm.bwA2AIntra.toFixed(0)+" GB/s":"跨域对端 "+cm.legsRow.cross+"×"+cm.bwA2AInter.toFixed(0)+" GB/s,急速降速!"})</td><td>${fmtB(cm.dispatchSendB)}</td><td>${fmtT(cm.tDispatch)}</td><td class="l">动态,保守计暴露</td></tr>
+  <tr class="hl"><td class="l">团队权重 gather(${cm.legsTeam.cross===0?"域内 @"+cm.bwAGIntra.toFixed(0):"跨域 allgather @"+cm.bwAGInter.toFixed(0)} GB/s,轻微降速)</td><td>${fmtB(cm.gatherSendB)}</td><td>${fmtT(cm.tGather)}</td><td class="l">静态可预取;暴露 ${fmtT(cm.gatherExposure)}</td></tr></table>
+  <div class="note">通信量 = 单卡发送量(全对称交换,接收量相等);耗时 = 发送量 ÷ 带宽(${cm.bwDir==="unidir"?"单向口径:每方向带宽,全双工":"双向聚入口径:双向流量÷带宽"})。跨域对端与同域对端并行收发,取 max(同域流量份÷同域带宽, 跨域流量份÷跨域带宽)。跨域带宽来源:<b>${cm.interSrc}</b>(all2all ${cm.bwA2AInter.toFixed(0)} / allgather ${cm.bwAGInter.toFixed(0)} GB/s)。</div>`;
+  html+=`<table class="tb"><tr><th class="l">每卡/step 合计(发送量口径)</th><th>Ulysses</th><th>dispatch</th><th>gather</th><th>发送总量</th><th>gather 掩盖判定</th></tr>
+  <tr><td class="l">发送量 / 耗时</td><td>${fmtB(ulyWire*cfg.num_layers)} / ${fmtT(cm.ulyssesTotal)}</td><td>${fmtB(cm.dispatchSendB*m.cfg_moe)} / ${fmtT(cm.dispatchTotal)}</td><td>${fmtB(cm.gatherSendB*m.cfg_moe)} / ${fmtT(m.compute.moePrecise>=0?cm.gatherExposureTotal+ (cm.tGather-cm.gatherExposure)*m.cfg_moe:0)}</td><td>${fmtB(cm.commWireTotal)}</td><td class="l">${cm.gatherExposure<=0?tag(true,"窗口 "+fmtT(cm.windowPerLayer)+" ≥ "+fmtT(cm.tGather)+" → 完全掩盖"):tag(false,"暴露 "+fmtT(cm.gatherExposure)+"/层")}</td></tr></table>`;
+  html+=teamFlowSVG(m);
+  html+=teamFlowHTML(m);
+  html+=`<table class="tb"><tr><th class="l">通信组 → 域归属(每域 ${cfg.cards_per_domain} 卡;行 all2all 须域内,团队 allgather 允许跨域)</th><th>同域对端数</th><th>跨域对端数</th><th>同域带宽(GB/s)</th><th>跨域带宽(GB/s)</th><th>耗时/层</th></tr>
+  <tr><td class="l">交换组(行,all2all,G=${m.derived.G})</td><td>${cm.legsRow.same}</td><td>${cm.legsRow.cross}</td><td>${cm.bwA2AIntra.toFixed(0)}</td><td>${cm.bwA2AInter.toFixed(0)}</td><td>${fmtT(cm.tDispatch)}</td></tr>
+  <tr><td class="l">团队(列,gather,P=${m.derived.P})</td><td>${cm.legsTeam.same}</td><td>${cm.legsTeam.cross}</td><td>${cm.bwAGIntra.toFixed(0)}</td><td>${cm.bwAGInter.toFixed(0)}</td><td>${fmtT(cm.tGather)}</td></tr>
+  <tr><td class="l">Ulysses(全体 W=${m.derived.W})</td><td>${cm.legsUly.same}</td><td>${cm.legsUly.cross}</td><td>${cm.bwA2AIntra.toFixed(0)}</td><td>${cm.bwA2AInter.toFixed(0)}</td><td>${fmtT(cm.tUlysses)}</td></tr></table>`;
+ }
+ const other=computeModel({...cfg,moe_mode:isRot?"teamgrid":"rotate",rotate_kernel_eff:isRot?1:cfg.rotate_kernel_eff});
+ const teamRow=isRot?other:m,rotModel=isRot?m:other,cmpRot=rotModel.rot;
+ if(cmpRot){
+  html+=`<table class="tb"><tr><th class="l">双模式对比(同配置)</th><th>MoE 通信发送量/层</th><th>MoE 通信暴露/层</th><th>MoE 计算贡献/层</th><th>step</th><th>E2E(@${cfg.denoise_steps} 步)</th></tr>
+  <tr${isRot?"":" class='hl'"}><td class="l">团队网格${isRot?"":"(当前)"}</td><td>${fmtB(teamRow.comm.dispatchSendB+teamRow.comm.gatherSendB)}</td><td>${fmtT(teamRow.comm.dispatchTotal/m.cfg_moe+teamRow.comm.gatherExposureTotal/m.cfg_moe)}</td><td>${fmtT(teamRow.compute.tRouted)}</td><td>${fmtT(teamRow.step.stepTime)}</td><td>${fmtT(teamRow.step.e2e)}</td></tr>
+  <tr${isRot?" class='hl'":""}><td class="l">权重轮转${isRot?"(当前)":""}</td><td>${fmtB(cmpRot.p2pSend+cmpRot.agSend)}</td><td>${fmtT(cmpRot.exposure)}</td><td>${fmtT(cmpRot.rotComp)}</td><td>${fmtT(rotModel.step.stepTime)}</td><td>${fmtT(rotModel.step.e2e)}</td></tr></table>
+  <div class="note">对比说明:两种模式计算量恒同(H·S/W 不变量);团队网格 = 动态 token all2all + 1 次团队 gather;轮转 = 零 token 通信 + G 组权重全量流转(机内 P2P ${cmpRot.bwP2PIn.toFixed(0)}/跨机 ${cmpRot.bwP2PX.toFixed(0)} GB/s,组内 AG)。</div>`;
+ }
+ document.getElementById("comm").innerHTML=html;
+ document.getElementById("comm-f").textContent=m.F.comm.join("\n");
+}
+const STEPCOL={moe:"#3b6fd4",attn:"#e2a33c",uly:"#3fae7a",disp:"#9b6bd4",gath:"#c94f4f"};
+function renderStep(m){
+ const s=m.step,cm=m.comm,cp=m.compute;
+ const isRot=cfg.moe_mode==="rotate"&&m.rot;
+ const parts=[["MoE 精确计算",cp.moePrecise,STEPCOL.moe],["attention 预估/实测",cp.attnTotal,STEPCOL.attn],["Ulysses(暴露)",cm.ulyssesTotal,STEPCOL.uly],
+  isRot?["轮转链暴露",cm.gatherExposureTotal,STEPCOL.gath]:["dispatch(暴露)",cm.dispatchTotal,STEPCOL.disp]];
+ if(!isRot)parts.push(["gather 暴露",cm.gatherExposureTotal,STEPCOL.gath]);
+ let html=`<table class="tb"><tr><th class="l">汇总</th><th>耗时</th></tr>
+ <tr><td class="l">MoE 精确计算</td><td>${fmtT(cp.moePrecise)}</td></tr>
+ <tr><td class="l">attention 阶段</td><td>${fmtT(cp.attnTotal)}</td></tr>
+ <tr><td class="l">通信暴露(Ulysses${isRot?" + 轮转链暴露":" + dispatch + gather"})</td><td>${fmtT(cm.ulyssesTotal+cm.dispatchTotal+cm.gatherExposureTotal)}</td></tr>
+ <tr class="hl"><td class="l"><b>step 总时长(保守:动态通信全暴露)</b></td><td><b>${fmtT(s.stepTime)}</b></td></tr>
+ <tr class="hl"><td class="l"><b>E2E(×${cfg.denoise_steps} 步)</b></td><td><b>${fmtT(s.e2e)}</b></td></tr>
+ <tr><td class="l">通信发送量合计/卡/step</td><td>${fmtB(cm.commWireTotal)}</td></tr>
+ <tr><td class="l">通信暴露占 step</td><td>${((cm.ulyssesTotal+cm.dispatchTotal+cm.gatherExposureTotal)/s.stepTime*100).toFixed(1)}%</td></tr></table>`;
+ document.getElementById("step").innerHTML=html;
+ document.getElementById("step-f").textContent=m.F.step.join("\n");
+ let bar="";
+ for(const[n,t,col]of parts){const wpc=Math.max(0,t/s.stepTime*100);bar+=`<div style="width:${wpc.toFixed(2)}%;background:${col}" title="${n} ${fmtT(t)}">${wpc>=8?n+" "+wpc.toFixed(1)+"%":""}</div>`}
+ document.getElementById("stepbar").innerHTML=bar;
+ document.getElementById("steplgd").innerHTML=parts.map(([n,t,col])=>`<span><i style="background:${col}"></i>${n} ${fmtT(t)}</span>`).join("");
+}
+function snapList(){try{return JSON.parse(localStorage.getItem("mh_moe_team_grid_snaps")||"[]")}catch(e){return[]}}
+function snapSave(l){localStorage.setItem("mh_moe_team_grid_snaps",JSON.stringify(l))}
+function renderSnaps(){
+ const l=snapList();
+ let html=`<table class="tb"><tr><th class="l">名称</th><th>W/G/P</th><th>量化</th><th>S</th><th>静态 GiB</th><th>峰值 GiB</th><th>MoE 耗时</th><th>step</th><th>E2E</th><th>通信暴露占比</th><th>gather 掩盖</th><th class="l">操作</th></tr>`;
+ l.forEach((s,i)=>{html+=`<tr${s.loaded?" class='hl'":""}><td class="l">${s.name}</td><td>${s.wgp}</td><td class="l">${s.quant}</td><td>${fmtN(s.S,0)}</td><td>${s.staticGiB.toFixed(2)}</td><td>${s.peakGiB.toFixed(2)}</td><td>${s.moeMs.toFixed(0)} ms</td><td>${s.stepMs.toFixed(0)} ms</td><td>${s.e2eS.toFixed(0)} s</td><td>${s.commExpPct.toFixed(1)}%</td><td>${s.masked?"✓":"✗"}</td><td class="l">${s.cfg?`<button class="sec" onclick="snapLoad(${i})">载入</button> `:""}<button class="danger" onclick="snapDel(${i})">删</button></td></tr>`});
+ html+="</table>";
+ if(!l.length)html+="<div class='note'>暂无快照。命名后点「保存快照」;点击行内「载入」可切换到该配置的建模数据。</div>";
+ document.getElementById("snap-table").innerHTML=html;
+}
+function snapDel(i){const l=snapList();l.splice(i,1);snapSave(l);renderSnaps()}
+function snapLoad(i){
+ const l=snapList();const s=l[i];
+ if(!s||!s.cfg){renderSnaps();return}
+ for(const sec of SCHEMA)for(const it of sec.items){
+   if(s.cfg[it.k]===undefined)continue;
+   const el=document.getElementById("in-"+it.k);
+   if(el)el.value=String(s.cfg[it.k]);
+ }
+ l.forEach((x,j)=>x.loaded=j===i);
+ snapSave(l);
+ recalc();
+ renderSnaps();
+}
+function snapExport(){
+ const l=snapList();
+ document.getElementById("snap-export-view").textContent=JSON.stringify(l,null,2);
+ try{navigator.clipboard.writeText(JSON.stringify(l,null,2))}catch(e){}
+}
+function renderSelf(){
+ const sc=selfCheck();
+ const badge=document.getElementById("sc-badge");
+ badge.textContent=sc.pass?`自检 ${sc.rows.filter(x=>x.ok).length}/${sc.rows.length} 通过`:`自检 ${sc.rows.filter(x=>x.ok).length}/${sc.rows.length} 通过`;
+ badge.className="badge "+(sc.pass?"ok":"bad");
+ let html=`<table class="tb"><tr><th class="l">指标</th><th>工具计算值</th><th>手算基准</th><th>容差</th><th>判定</th></tr>`;
+ for(const r of sc.rows)html+=`<tr><td class="l">${r.name}</td><td>${typeof r.act==="number"?r.act.toPrecision(8):r.act}</td><td>${r.exp}</td><td>±${(r.tol*100).toFixed(1)}%</td><td>${tag(r.ok,r.ok?"✓":"✗")}</td></tr>`;
+ html+="</table>";
+ document.getElementById("sc-out").innerHTML=html;
+}
+let lastModel=null;
+function recalc(){
+ readCfg();
+ const m=computeModel(cfg);
+ m.cfg_moe=cfg.moe_layers;
+ lastModel=m;
+ renderValid(m);renderTopo(m);renderHBM(m);renderComp(m);renderComm(m);renderStep(m);renderSelf();
+ document.getElementById("warnbox").style.display="none";
+}
+function saveSnap(){
+ readCfg();
+ const m=computeModel({...cfg});m.cfg_moe=cfg.moe_layers;
+ const nameEl=document.getElementById("snap-name");
+ const nm=(nameEl&&nameEl.value&&nameEl.value.trim())||("W"+cfg.world_size+"-G"+cfg.head_groups+" "+new Date().toLocaleTimeString("zh-CN",{hour12:false}));
+ const l=snapList();
+ l.push({name:nm,ts:Date.now(),cfg:{...cfg},wgp:`${cfg.world_size}/${cfg.head_groups}/${cfg.world_size/cfg.head_groups}`,
+  quant:`${cfg.quant_routed}+${cfg.quant_shared}`,S:cfg.seq_len,
+  staticGiB:m.weights.staticTotal/GIB,peakGiB:m.weights.peakTotal/GIB,moeMs:m.compute.moePrecise*1e3,
+  stepMs:m.step.stepTime*1e3,e2eS:m.step.e2e,
+  commExpPct:(m.comm.ulyssesTotal+m.comm.dispatchTotal+m.comm.gatherExposureTotal)/m.step.stepTime*100,
+  masked:m.comm.gatherExposure<=0});
+ snapSave(l);renderSnaps();
+ if(nameEl)nameEl.value="";
+}
+buildPanel();
+document.getElementById("cfg-panel").addEventListener("input",recalc);
+document.getElementById("cfg-panel").addEventListener("change",recalc);
+document.getElementById("snap-save").onclick=saveSnap;
+document.getElementById("snap-clear").onclick=()=>{snapSave([]);renderSnaps()};
+document.getElementById("snap-export").onclick=snapExport;
+document.getElementById("sc-run").onclick=renderSelf;
+recalc();
+renderSnaps();
+</script>
+</body>
+</html>
